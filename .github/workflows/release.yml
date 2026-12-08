@@ -20,6 +20,7 @@ jobs:
         run: |
           git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
           test "$(git cat-file -t "$GITHUB_REF_NAME")" = tag || { echo "$GITHUB_REF_NAME is not an annotated tag; its message is the release notes." >&2; exit 1; }
+      - uses: jdx/mise-action@v5
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release
