@@ -46,7 +46,7 @@ cp target/release/diktafond "$app/Contents/MacOS/diktafond"
 # Bundle libtranscribe and its sibling ggml dylibs next to diktafond so it
 # resolves them from @executable_path/../Frameworks rather than the build tree.
 rpaths=$(otool -l target/release/diktafond | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
-transcribe_lib_dir=$(printf '%s\n' "$rpaths" | grep '/transcribe-cpp-sys-' | head -n 1 || true)
+transcribe_lib_dir=$(printf '%s\n' "$rpaths" | grep -E '/transcribe-cpp-sys[-/]' | head -n 1 || true)
 if [ -z "$transcribe_lib_dir" ] || [ ! -d "$transcribe_lib_dir" ]; then
   echo "Could not locate transcribe-cpp-sys lib dir in target/release/diktafond LC_RPATH:" >&2
   printf '%s\n' "$rpaths" >&2

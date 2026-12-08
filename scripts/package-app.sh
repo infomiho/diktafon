@@ -96,7 +96,7 @@ done
 # Bundle libtranscribe and its sibling ggml dylibs in Contents/Frameworks and
 # strip the build-tree rpath so diktafond resolves only from the app bundle.
 rpaths=$(otool -l "$daemon" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
-transcribe_lib_dir=$(printf '%s\n' "$rpaths" | grep '/transcribe-cpp-sys-' | head -n 1 || true)
+transcribe_lib_dir=$(printf '%s\n' "$rpaths" | grep -E '/transcribe-cpp-sys[-/]' | head -n 1 || true)
 if [ -z "$transcribe_lib_dir" ] || [ ! -d "$transcribe_lib_dir" ]; then
   echo "Could not locate transcribe-cpp-sys lib dir in $daemon LC_RPATH:" >&2
   printf '%s\n' "$rpaths" >&2
