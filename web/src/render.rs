@@ -45,10 +45,10 @@ pub fn home(releases: &[Release], fingerprint: &Fingerprint) -> String {
                 article #speechDemo .tile-wide {
                     (viz::speech())
                     h2 { "On-device speech" }
-                    p { "Canary 1B Flash or Cohere Transcribe runs locally through transcribe.cpp, so your audio never leaves the Mac." }
+                    p { "Cohere Transcribe 2.0 Nano or Canary 1B Flash runs locally through transcribe.cpp, so your audio never leaves the Mac." }
                     ul .chips {
+                        li { "Cohere Transcribe 2.0 Nano" }
                         li { "Canary 1B Flash" }
-                        li { "Cohere Transcribe" }
                     }
                 }
                 article {

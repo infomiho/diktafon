@@ -35,13 +35,20 @@ cp crates/diktafon/resources/Info.plist "$app/Contents/Info.plist"
 # "diktafon" and you cannot tell which row is which.
 /usr/libexec/PlistBuddy -c "Set :CFBundleName diktafon-dev" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName diktafon-dev" "$app/Contents/Info.plist"
-mkdir -p "$app/Contents/Resources"
+mkdir -p "$app/Contents/Resources" "$app/Contents/Frameworks"
 cp crates/diktafon/resources/diktafon.icns "$app/Contents/Resources/diktafon.icns"
 cp THIRD_PARTY_NOTICES.md "$app/Contents/Resources/THIRD_PARTY_NOTICES.md"
 cp -R licenses "$app/Contents/Resources/licenses"
 cp target/release/diktafon "$app/Contents/MacOS/diktafon"
 # Next to the client so its auto-spawn finds it.
 cp target/release/diktafond "$app/Contents/MacOS/diktafond"
+
+# Bundle libtranscribe and its sibling ggml dylibs next to diktafond so it
+# resolves them from @executable_path/../Frameworks rather than the build tree.
+transcribe_lib_dir=$(otool -l target/release/diktafond | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}' | grep '/transcribe-cpp-sys-' | head -n 1)
+test -d "$transcribe_lib_dir"
+cp -RP "$transcribe_lib_dir"/*.dylib "$app/Contents/Frameworks/"
+install_name_tool -delete_rpath "$transcribe_lib_dir" "$app/Contents/MacOS/diktafond"
 
 identity="${DIKTAFON_CODESIGN_IDENTITY:-}"
 if [ -z "$identity" ]; then
@@ -52,6 +59,12 @@ if [ -n "$identity" ]; then
 else
   echo "No Apple Development identity found; signing ad-hoc (permissions reset on rebuild)"
 fi
+for lib in "$app/Contents/Frameworks"/*.dylib; do
+  if [ -f "$lib" ] && [ ! -L "$lib" ]; then
+    codesign --force --sign "${identity:--}" "$lib"
+  fi
+done
+codesign --force --sign "${identity:--}" "$app/Contents/MacOS/diktafond"
 codesign --force --sign "${identity:--}" "$app"
 codesign --verify --deep "$app"
 plutil -lint "$app/Contents/Info.plist" > /dev/null

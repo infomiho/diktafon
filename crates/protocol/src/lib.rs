@@ -30,7 +30,7 @@ pub const DEFAULT_APPLE_PROMPT: &str = "Touch up the raw transcript slightly so 
 pub const VERSION_MISMATCH_PREFIX: &str = "protocol version mismatch";
 pub const MODEL_MISMATCH_PREFIX: &str = "model selection mismatch";
 
-pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "canary-1b-flash-q5-k-m";
+pub const DEFAULT_TRANSCRIPTION_MODEL: &str = "cohere-transcribe-2-nano-q5-k-m";
 pub const DEFAULT_POLISHING_MODEL: &str = "s1-mini-q4-k-m";
 pub const CROATIAN_TRANSCRIPTION_MODEL: &str = "diktafon-dictate-hr-1-q5-k-m";
 pub const CROATIAN_POLISHING_MODEL: &str = "diktafon-polisher-hr-1-q5-k-m";
@@ -384,8 +384,8 @@ mod tests {
             },
         )
         .unwrap();
-        let mut expected = vec![40, 0, 0, 0, 0, 7, 22];
-        expected.extend_from_slice(b"canary-1b-flash-q5-k-m");
+        let mut expected = vec![49, 0, 0, 0, 0, 7, 31];
+        expected.extend_from_slice(b"cohere-transcribe-2-nano-q5-k-m");
         expected.push(14);
         expected.extend_from_slice(b"s1-mini-q4-k-m");
         assert_eq!(buf, expected);

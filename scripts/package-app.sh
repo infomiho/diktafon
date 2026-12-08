@@ -93,14 +93,26 @@ for extra in XPCServices Headers PrivateHeaders Modules; do
   rm -rf "${sparkle_framework:?}/$extra" "${sparkle_framework:?}/Versions/B/$extra"
 done
 
+# Bundle libtranscribe and its sibling ggml dylibs in Contents/Frameworks and
+# strip the build-tree rpath so diktafond resolves only from the app bundle.
+transcribe_lib_dir=$(otool -l "$daemon" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}' | grep '/transcribe-cpp-sys-' | head -n 1)
+test -d "$transcribe_lib_dir"
+cp -RP "$transcribe_lib_dir"/*.dylib "$contents/Frameworks/"
+install_name_tool -delete_rpath "$transcribe_lib_dir" "$contents/MacOS/diktafond"
+
 # Copied resources can carry Finder info that codesign rejects as detritus.
 xattr -cr "$app"
 # Nested code signs first, then the bundle seals over it. Library validation
-# under the hardened runtime requires the framework to carry the same
+# under the hardened runtime requires frameworks and dylibs to carry the same
 # identity as the app.
 sign "$sparkle_framework/Versions/B/Autoupdate"
 sign "$sparkle_framework/Versions/B/Updater.app"
 sign "$sparkle_framework"
+for lib in "$contents/Frameworks"/*.dylib; do
+  if [ -f "$lib" ] && [ ! -L "$lib" ]; then
+    sign "$lib"
+  fi
+done
 sign "$contents/MacOS/diktafond"
 sign_app "$app"
 codesign --verify --deep --strict "$app"

@@ -18,7 +18,7 @@
 ## Features
 
 - Hold Option+Space to record, release to transcribe and paste
-- On-device speech with Canary 1B Flash or Cohere Transcribe
+- On-device speech with Cohere Transcribe 2.0 Nano or Canary 1B Flash
 - An optional cleanup pass that removes fillers and fixes punctuation
 - A menu bar app with no dock icon and no window to manage
 - Selectable local model pipelines, hotkey, and sound cues
@@ -45,7 +45,7 @@ Release downloads are signed with Developer ID and notarized by Apple.
 
 ## Models
 
-- Speech-to-text: [Canary 1B Flash](https://huggingface.co/nvidia/canary-1b-flash) by default, or Cohere Transcribe, running on-device via transcribe.cpp.
+- Speech-to-text: [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) by default, or Canary 1B Flash, running on-device via transcribe.cpp.
 - Cleanup pass: [S1-mini by Superwhisper](https://huggingface.co/superwhisper/s1-mini) removes fillers and false starts, fixes punctuation, and normalizes numbers, dates, and emails.
 - Licenses and model attribution: [third-party notices](THIRD_PARTY_NOTICES.md).
 

@@ -170,3 +170,25 @@ Diktafon Dictate HR 1 (fine-tuned Canary 1B v2) and Diktafon Polisher HR 1 (fine
 
 Dictate HR 1 runs at 43x realtime in 1.02 GB, and a warm polish takes 0.32 s median. Sending a dictation of up to 40 s to the ASR as one piece instead of one piece per pause cut the final-text WER from 7.8% to 6.7% on the same clips with an earlier pair of these models, because every piece is transcribed as a finished sentence. Model cards: [Dictate HR 1](https://huggingface.co/infomiho/diktafon-dictate-hr-1), [Polisher HR 1](https://huggingface.co/infomiho/diktafon-polisher-hr-1).
 
+## Cohere Transcribe 2.0 Nano (2026-12-08)
+
+Method: the five confirmed `eval-own` clips (126.6 s) on an M2 Pro (`MTL0`) under transcribe.cpp 0.6.0, paired with S1-mini Q4_K_M, run through `diktafon --transcribe-file` in both `--pieces` (live VAD pieces) and fixed 5 s chunk modes (best of two warm runs). WER uses the canonicalization above.
+
+| Transcription | Mode | Canonicalized Raw WER | ASR time (Speed) | Mean polish | Download |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Cohere 2.0 Nano Q5_K_M (`clean`) | `--pieces` | 1.74% (4/230) | 1.13s (112.4x RT) | 0.36s | 386 MB |
+| Cohere 2.0 Nano Q5_K_M (`verbatim`) | `--pieces` | 5.22% (12/230) | 1.13s (111.6x RT) | 0.36s | 386 MB |
+| Canary 1B Flash Q5_K_M | `--pieces` | 2.17% (5/230) | 2.25s (56.3x RT) | 0.40s | 770 MB |
+| Cohere Transcribe 1.0 Q5_K_M | `--pieces` | 3.91% (9/230) | 3.55s (35.7x RT) | 0.37s | 1.77 GB |
+| Cohere 2.0 Nano Q5_K_M (`clean`) | fixed 5s | 3.48% (8/230) | 1.46s (86.6x RT) | 0.34s | 386 MB |
+| Cohere 2.0 Nano Q5_K_M (`verbatim`) | fixed 5s | 7.83% (18/230) | 1.48s (85.7x RT) | 0.34s | 386 MB |
+| Cohere Transcribe 1.0 Q5_K_M | fixed 5s | 5.22% (12/230) | 4.79s (26.4x RT) | 0.35s | 1.77 GB |
+| Canary 1B Flash Q5_K_M | fixed 5s | 10.87% (25/230) | 2.83s (44.7x RT) | 0.34s | 770 MB |
+
+Whole-clip `asr_bench` with `/usr/bin/time -l` measured Cohere 2.0 Nano (`clean`) at 114.8x realtime warm (89.5 ms warm load, 285 MB peak RSS, 367 MiB mapped weights). With 5 s of trailing digital silence appended to every clip, neither `verbatim` nor `clean` invented trailing text. Under fixed 5 s chunks, Cohere 2.0 Nano dropped no clauses where Canary dropped clauses in clips 01, 02, and 03. On 16 retained real English dictations (`--pieces`), Cohere 2.0 Nano ran in 50 to 190 ms per clip with cleaner technical casing (`GitHub`, `localhost`, `README`, `sub-agent`) and question punctuation.
+
+Setting `TranscriptStyle::Clean` when `model.supports(Feature::TranscriptStyle)` is true is load-bearing: `cohere_v2` defaults to `Verbatim`, which keeps fillers (`Uh`, `Um`, `hmm`) and duplicates (`includes includes`).
+
+Decision: `cohere-transcribe-2-nano-q5-k-m` becomes the new default transcription model for new installs, and Cohere Transcribe 1.0 (`cohere-transcribe-q5-k-m`) is retired from the catalog. Existing installs with `canary-1b-flash-q5-k-m` saved in `config.json` stay on Canary.
+
+

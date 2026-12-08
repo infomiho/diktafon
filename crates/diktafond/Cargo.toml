@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-transcribe-cpp = { version = "0.2.0", default-features = false, features = ["metal"] }
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["metal", "shared"] }
 llama-cpp-2 = { version = "0.1.154", features = ["metal"] }
 encoding_rs = "0.8"
 signal-hook = "0.3"

@@ -14,12 +14,12 @@ NVIDIA Canary 1B Flash (`nvidia/canary-1b-flash`) and Canary 1B v2 (`nvidia/cana
 
 The conversions and quantizations are adaptations licensed under CC BY 4.0 by handy-computer. No endorsement by NVIDIA or handy-computer is implied.
 
-## Cohere Transcribe and Handy GGUF
+## Cohere Transcribe 2.0 Nano and Handy GGUF
 
-Cohere Transcribe (`CohereLabs/cohere-transcribe-03-2026`) was developed by Cohere and Cohere Labs and is licensed under the Apache License, Version 2.0. Diktafon uses the GGUF conversion and Q5_K_M quantization published by handy-computer for transcribe.cpp.
+Cohere Transcribe 2.0 Nano (`CohereLabs/cohere-transcribe-2.0-nano`) was developed by Cohere and Cohere Labs and is licensed under the Apache License, Version 2.0. Diktafon uses the GGUF conversion and Q5_K_M quantization published by handy-computer for transcribe.cpp.
 
-- Cohere source: https://huggingface.co/CohereLabs/cohere-transcribe-03-2026/tree/76b8b23e8607f35f0265a23d481b338fb0e26aea
-- Handy conversion: https://huggingface.co/handy-computer/cohere-transcribe-03-2026-gguf/tree/dfa4adebb64f3076b7b6b90b721275cc069cb421
+- Cohere source: https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano/tree/5c711e69110b7a9759876fe2e1ad4d831ab7bdc8
+- Handy conversion: https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf/tree/e964315c3683c5c767418452ccce0819f455ac11
 
 ## "S1-mini" by "Superwhisper"
 
@@ -37,15 +37,15 @@ Copyright 2024 Alibaba Cloud
 
 ## transcribe.cpp
 
-transcribe.cpp, revision `c6a9257cdf8e9c6918c0f8f876246db048a22103`, is licensed under the MIT License.
+transcribe.cpp 0.6.0, revision `fcdf11ce393741db1bf7a84c9d3b6d74c6684866`, is licensed under the MIT License.
 
 Copyright (c) 2026 The transcribe.cpp authors
 
-Its vendored ggml revision `8c63e70982c95ceb862e3a1073a2c1beef75d60a` is MIT licensed.
+Its vendored ggml 1.1.0 is MIT licensed.
 
 Copyright (c) 2023-2026 The ggml authors
 
-Its vendored miniz 3.1.1 revision `d10b03cc73475af673df40f06e5cefd1d5f940d9` is MIT licensed.
+Its vendored miniz 3.1.1 is MIT licensed.
 
 Copyright 2013-2014 RAD Game Tools and Valve Software
 
@@ -53,7 +53,7 @@ Copyright 2010-2014 Rich Geldreich and Tenacious Software LLC
 
 All Rights Reserved.
 
-- Source and third-party notices: https://github.com/handy-computer/transcribe.cpp/tree/c6a9257cdf8e9c6918c0f8f876246db048a22103
+- Source and third-party notices: https://github.com/handy-computer/transcribe.cpp/tree/fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 
 ## llama.cpp and Rust bindings
 

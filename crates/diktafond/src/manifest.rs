@@ -449,11 +449,19 @@ mod tests {
         let root = Path::new("/models");
         assert_eq!(
             model_path(root, DEFAULT_TRANSCRIPTION_MODEL).unwrap(),
-            root.join("canary-1b-flash-Q5_K_M.gguf")
+            root.join("cohere-transcribe-2.0-nano-Q5_K_M.gguf")
         );
         assert_eq!(
             model_path(root, DEFAULT_POLISHING_MODEL).unwrap(),
             root.join("s1-mini-q4_k_m.gguf")
+        );
+        let cohere = model(DEFAULT_TRANSCRIPTION_MODEL).unwrap();
+        assert_eq!(cohere.backend, ModelBackend::TranscribeCpp);
+        assert_eq!(cohere.files.len(), 1);
+        assert_eq!(cohere.files[0].size, 385_788_960);
+        assert_eq!(
+            cohere.files[0].sha256,
+            "b4777c482d026ef4f9b9df26692e41abf0a214cf4324ebbee86756e97c16286f"
         );
         let canary = model("canary-1b-flash-q5-k-m").unwrap();
         assert_eq!(canary.backend, ModelBackend::TranscribeCpp);

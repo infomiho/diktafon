@@ -128,6 +128,7 @@ fn main() {
         &transcribe_cpp::ModelOptions {
             backend: transcribe_cpp::Backend::Auto,
             device: None,
+            ..Default::default()
         },
     )
     .expect("loading");
@@ -137,12 +138,18 @@ fn main() {
         model.device().map(|device| device.name).unwrap_or_default(),
         load_start.elapsed()
     );
+    let transcript_style = if model.supports(transcribe_cpp::Feature::TranscriptStyle) {
+        transcribe_cpp::TranscriptStyle::Clean
+    } else {
+        transcribe_cpp::TranscriptStyle::Default
+    };
     let mut session = model.session().expect("creating session");
 
     let run_options = transcribe_cpp::RunOptions {
         language: Some(language),
         task: transcribe_cpp::Task::Transcribe,
         pnc: transcribe_cpp::Pnc::Default,
+        transcript_style,
         ..Default::default()
     };
     let mut total_audio = 0.0f32;

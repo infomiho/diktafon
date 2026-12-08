@@ -1,6 +1,6 @@
 # diktafon
 
-Local-only macOS dictation: hold Option+Space (or press it twice, see `hotkey_behavior`), speak, and transcribed (Canary 1B Flash) and polished (S1-mini) text is pasted into the frontmost app. Croatian uses Diktafon Dictate HR 1 and Diktafon Polisher HR 1, chosen together when the language switches to Croatian.
+Local-only macOS dictation: hold Option+Space (or press it twice, see `hotkey_behavior`), speak, and transcribed (Cohere Transcribe 2.0 Nano) and polished (S1-mini) text is pasted into the frontmost app. Croatian uses Diktafon Dictate HR 1 and Diktafon Polisher HR 1, chosen together when the language switches to Croatian.
 
 - Before committing, run `scripts/ci-checks.sh`: it is the exact set CI runs (`cargo fmt --all --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`). Weaker local checks miss lints in test and example targets. `git config core.hooksPath scripts/hooks` installs it as a pre-commit hook.
 - Tasks are managed in Beads: `bd ready` to pick work, `bd show <id>` for details, update status as you go.

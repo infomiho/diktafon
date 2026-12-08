@@ -74,17 +74,21 @@ trait Transcriber: Send {
     fn transcribe(&mut self, samples: &[f32], language: &str) -> Result<String>;
 }
 
-struct TranscribeCppTranscriber(transcribe_cpp::Session);
+struct TranscribeCppTranscriber {
+    session: transcribe_cpp::Session,
+    transcript_style: transcribe_cpp::TranscriptStyle,
+}
 
 impl Transcriber for TranscribeCppTranscriber {
     fn transcribe(&mut self, samples: &[f32], language: &str) -> Result<String> {
         let options = transcribe_cpp::RunOptions {
             task: transcribe_cpp::Task::Transcribe,
             pnc: transcribe_cpp::Pnc::Default,
+            transcript_style: self.transcript_style,
             language: Some(language.to_string()),
             ..Default::default()
         };
-        self.0
+        self.session
             .run(samples, &options)
             .map(|transcript| transcript.text)
             .map_err(|error| anyhow!("{error}"))
@@ -100,6 +104,7 @@ fn load_models(models_dir: &Path, selection: &ModelSelection) -> Result<Models> 
             let options = transcribe_cpp::ModelOptions {
                 backend: transcribe_cpp::Backend::Auto,
                 device: None,
+                ..Default::default()
             };
             let model = transcribe_cpp::Model::load_with(&asr_path, &options)
                 .context("loading transcribe.cpp model")?;
@@ -108,6 +113,11 @@ fn load_models(models_dir: &Path, selection: &ModelSelection) -> Result<Models> 
                 .device()
                 .map(|device| device.name)
                 .unwrap_or_else(|_| "unknown device".into());
+            let transcript_style = if model.supports(transcribe_cpp::Feature::TranscriptStyle) {
+                transcribe_cpp::TranscriptStyle::Clean
+            } else {
+                transcribe_cpp::TranscriptStyle::Default
+            };
             println!(
                 "ASR {} loaded through {} on {}",
                 model.arch(),
@@ -115,9 +125,10 @@ fn load_models(models_dir: &Path, selection: &ModelSelection) -> Result<Models> 
                 device
             );
             (
-                Box::new(TranscribeCppTranscriber(
-                    model.session().context("creating transcribe.cpp session")?,
-                )),
+                Box::new(TranscribeCppTranscriber {
+                    session: model.session().context("creating transcribe.cpp session")?,
+                    transcript_style,
+                }),
                 backend,
                 device,
             )

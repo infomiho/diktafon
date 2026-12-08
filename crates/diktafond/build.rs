@@ -87,4 +87,12 @@ fn main() {
         println!("cargo:rustc-link-arg=FoundationModels");
     }
     println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
+    println!("cargo:rerun-if-env-changed=DEP_TRANSCRIBE_CPP_LIB_DIR");
+    println!("cargo:rustc-link-arg=-Wl,-rpath,@executable_path/../Frameworks");
+    if let Some(lib_dir) = env::var_os("DEP_TRANSCRIBE_CPP_LIB_DIR") {
+        println!(
+            "cargo:rustc-link-arg=-Wl,-rpath,{}",
+            Path::new(&lib_dir).display()
+        );
+    }
 }
