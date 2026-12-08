@@ -95,8 +95,13 @@ done
 
 # Bundle libtranscribe and its sibling ggml dylibs in Contents/Frameworks and
 # strip the build-tree rpath so diktafond resolves only from the app bundle.
-transcribe_lib_dir=$(otool -l "$daemon" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}' | grep '/transcribe-cpp-sys-' | head -n 1)
-test -d "$transcribe_lib_dir"
+rpaths=$(otool -l "$daemon" | awk '/cmd LC_RPATH/{f=1} f && /path /{print $2; f=0}')
+transcribe_lib_dir=$(printf '%s\n' "$rpaths" | grep '/transcribe-cpp-sys-' | head -n 1 || true)
+if [ -z "$transcribe_lib_dir" ] || [ ! -d "$transcribe_lib_dir" ]; then
+  echo "Could not locate transcribe-cpp-sys lib dir in $daemon LC_RPATH:" >&2
+  printf '%s\n' "$rpaths" >&2
+  exit 1
+fi
 cp -RP "$transcribe_lib_dir"/*.dylib "$contents/Frameworks/"
 install_name_tool -delete_rpath "$transcribe_lib_dir" "$contents/MacOS/diktafond"
 
