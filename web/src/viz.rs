@@ -6,38 +6,115 @@
 
 use maud::{Markup, html};
 
-const VIEW_NARROW: &str = "0 0 280 72";
 const VIEW_SILENCE: &str = "0 0 280 110";
 const VIEW_STACK: &str = "0 0 280 152";
 
 pub fn speech() -> Markup {
     html! {
-        div .viz .viz-speech aria-hidden="true" {
-            div .speech-pill {
-                div .speech-wash {
-                    span {} span {} span {}
+        div .pipeline-diagram {
+            div .pipeline-output {
+                div .pipeline-output-text .is-complete #pipelineOutputText {
+                    "Pošalji mi novi build nakon ručka."
                 }
-                div .speech-dots {
-                    @for _ in 0..15 {
-                        span {}
+            }
+            div .pipeline-pill aria-hidden="true" {
+                div .speech-pill #pipelinePill {
+                    div .speech-wash #pipelineWash {
+                        span {} span {} span {}
+                    }
+                    div .speech-dots #pipelineDots {
+                        @for _ in 0..15 {
+                            span {}
+                        }
+                    }
+                    div .speech-readout {
+                        span .speech-lang #pipelinePillLang {}
+                        span .speech-label #pipelinePillLabel { "Ready" }
                     }
                 }
-                span .speech-label { "Transcribing" }
+            }
+            div .pipeline-flow #pipelineFlow {
+                div .pipeline-router #pipelineRouter {
+                    div .pipeline-router-top {
+                        span .pipeline-router-name {
+                            span .sig-dot #pipelineDotRouter {}
+                            "Silero 95 · 9 MB"
+                        }
+                        span .pipeline-code #pipelineRouterCode { "Auto" }
+                    }
+                    div .pipeline-router-detail {
+                        span { "Always resident" }
+                        span { "3 ms" }
+                    }
+                }
+                div .pipeline-spurs aria-hidden="true" {
+                    svg viewBox="0 0 42 220" preserveAspectRatio="none" {
+                        path #pipelineSplitEn .pipeline-path d="M 0 110 C 20 110, 20 54, 42 54" {}
+                        path #pipelineSplitHr .pipeline-path d="M 0 110 C 20 110, 20 166, 42 166" {}
+                    }
+                }
+                div .pipeline-tracks {
+                    (language_track(
+                        "pipelineRowEn",
+                        "English",
+                        "EN",
+                        "pipelineRamEn",
+                        "pipelineFillEn",
+                        ("pipelineEnAsr", "pipelineDotEnAsr", "Cohere Nano", "386 MB · 89 ms"),
+                        ("pipelineEnPol", "pipelineDotEnPol", "S1-mini", "484 MB · 178 ms"),
+                    ))
+                    (language_track(
+                        "pipelineRowHr",
+                        "Croatian",
+                        "HR",
+                        "pipelineRamHr",
+                        "pipelineFillHr",
+                        ("pipelineHrAsr", "pipelineDotHrAsr", "Dictate HR 1", "837 MB · 119 ms"),
+                        ("pipelineHrPol", "pipelineDotHrPol", "Polisher HR 1", "578 MB · 121 ms"),
+                    ))
+                }
             }
         }
     }
 }
 
-/// Cleanup on every take: a filler word gets struck out on hover.
-pub fn cleanup() -> Markup {
+fn language_track(
+    row_id: &str,
+    name: &str,
+    code: &str,
+    ram_id: &str,
+    fill_id: &str,
+    asr: (&str, &str, &str, &str),
+    pol: (&str, &str, &str, &str),
+) -> Markup {
     html! {
-        svg .viz .viz-cleanup viewBox=(VIEW_NARROW) aria-hidden="true" {
-            rect .line x="8" y="15" width="200" height="9" rx="4.5" {}
-            rect .line x="8" y="32" width="84" height="9" rx="4.5" {}
-            rect .filler x="100" y="32" width="54" height="9" rx="4.5" {}
-            rect .line x="162" y="32" width="64" height="9" rx="4.5" {}
-            rect .line x="8" y="49" width="150" height="9" rx="4.5" {}
-            line .strike x1="100" y1="36.5" x2="154" y2="36.5" {}
+        div .pipeline-lang-track id=(row_id) {
+            div .pipeline-lang-head {
+                span .pipeline-lang-title {
+                    (name) " " span .pipeline-code { (code) }
+                }
+                span .pipeline-lang-ram id=(ram_id) { "Unloaded · 0 MB" }
+            }
+            div .pipeline-ram-track {
+                div .pipeline-ram-fill id=(fill_id) {}
+            }
+            div .pipeline-steps {
+                div .pipeline-step id=(asr.0) {
+                    span .pipeline-sub-left {
+                        span .sig-dot id=(asr.1) {}
+                        span .pipeline-sub-name { (asr.2) }
+                    }
+                    span .pipeline-sub-meta { (asr.3) }
+                }
+                span .pipeline-arrow aria-hidden="true" { "→" }
+                div .pipeline-step id=(pol.0) {
+                    span .pipeline-sub-left {
+                        span .sig-dot id=(pol.1) {}
+                        span .pipeline-sub-name { (pol.2) }
+                    }
+                    span .pipeline-sub-meta { (pol.3) }
+                }
+            }
         }
     }
 }
@@ -77,7 +154,7 @@ pub fn history() -> Markup {
             line .handle x1="30" y1="21" x2="35" y2="26" {}
             rect .label x="8" y="38" width="46" height="8" rx="4" {}
             (history_row(54.0, "09:41", "Send the invoice", "tomorrow morning"))
-            (history_row(84.0, "09:18", "Call me after lunch", "about the new build"))
+            (history_row(84.0, "09:18", "Pošalji mi novi build", "nakon ručka"))
             (history_row(114.0, "08:52", "Move the meeting to", "Thursday afternoon"))
         }
     }

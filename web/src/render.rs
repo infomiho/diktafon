@@ -6,7 +6,7 @@ use crate::assets::{Fingerprint, LOGO_PATH, OG_IMAGE_PATH, STYLESHEET_PATH};
 use crate::github::{REPOSITORY_URL, Release, latest_with_download};
 use crate::viz;
 
-const DESCRIPTION: &str = "diktafon is local-only dictation for macOS. Hold a key, speak, release, and polished text is pasted where you are typing.";
+const DESCRIPTION: &str = "diktafon is local-only multilingual dictation for macOS. Hold a key, speak in any of your languages, release, and polished text is pasted where you are typing.";
 const OG_IMAGE_ALT: &str = "diktafon's General settings";
 
 fn releases_url() -> String {
@@ -24,7 +24,7 @@ pub fn home(releases: &[Release], fingerprint: &Fingerprint) -> String {
                 img .hero-logo src=(fingerprint.url(LOGO_PATH)) alt="" width="88" height="88";
                 h1 { "diktafon" }
                 p .tagline { "Local-only dictation for macOS." }
-                p .subtitle { "Hold Option+Space, speak, release. Polished text is pasted into the frontmost app." }
+                p .subtitle { "Hold Option+Space, speak in any of your languages, release. Polished text is pasted into the frontmost app." }
                 p .actions {
                     a .button href="/download" {
                         (download_icon())
@@ -42,23 +42,18 @@ pub fn home(releases: &[Release], fingerprint: &Fingerprint) -> String {
                 }
             }
             div .bento {
-                article #speechDemo .tile-wide {
+                article #speechDemo .tile-full {
+                    div .speech-head {
+                        div .speech-intro {
+                            h2 { "Small local models, auto language detection" }
+                            p { "Detects which language you speak mid-sentence, runs only that language's local models on your Mac, and pastes clean text." }
+                        }
+                        div .speech-controls role="group" aria-label="Demo language" {
+                            button .lang-toggle type="button" data-lang="en" aria-pressed="false" { "EN" }
+                            button .lang-toggle type="button" data-lang="hr" aria-pressed="true" { "HR" }
+                        }
+                    }
                     (viz::speech())
-                    h2 { "On-device speech" }
-                    p { "Cohere Transcribe 2.0 Nano or Canary 1B Flash runs locally through transcribe.cpp, so your audio never leaves the Mac." }
-                    ul .chips {
-                        li { "Cohere Transcribe 2.0 Nano" }
-                        li { "Canary 1B Flash" }
-                    }
-                }
-                article {
-                    (viz::cleanup())
-                    h2 { "Cleanup on every take" }
-                    p { "S1-mini by Superwhisper removes fillers and false starts and fixes punctuation, numbers, dates, and emails. On supported Macs, Apple Intelligence can polish instead." }
-                    ul .chips {
-                        li { "S1-mini by Superwhisper" }
-                        li { "Apple Intelligence" }
-                    }
                 }
                 article {
                     (viz::silence())
@@ -76,7 +71,7 @@ pub fn home(releases: &[Release], fingerprint: &Fingerprint) -> String {
                 article {
                     (viz::idle())
                     h2 { "Unloads when idle" }
-                    p { "After five idle minutes, diktafon releases its models and gives memory back." }
+                    p { "Only the active language stays in memory, and after five idle minutes diktafon releases everything and gives memory back." }
                 }
             }
             p .built-with {
