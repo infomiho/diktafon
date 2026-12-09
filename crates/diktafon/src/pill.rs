@@ -21,7 +21,7 @@ use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, Context, Entity,
     IntoElement, ParentElement, Pixels, Render, Styled, TextRun, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
-    ease_out_quint, point, px, rgba, size,
+    ease_out_quint, linear_color_stop, linear_gradient, point, px, rgba, size,
 };
 use objc2::MainThreadMarker;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -35,6 +35,9 @@ const CHIP_MAX: f32 = 260.;
 /// The window carries slack around the widest chip for the slide travel.
 const WINDOW_WIDTH: f32 = CHIP_MAX + 4.;
 const PILL_HEIGHT: Pixels = px(38.);
+const CHIP_BORDER: f32 = 1.;
+/// How far an end glow fades into the pill before its drift.
+const END_GLOW_REACH: f32 = 66.;
 const PAD_X: f32 = 14.;
 const CONTENT_GAP: f32 = 11.;
 
@@ -397,48 +400,90 @@ impl Pill {
     }
 
     /// A voice-driven glow wash behind the pill content while recording,
-    /// Siri-style. Three hue-shifted blobs (ember, red, rose; lows left,
-    /// highs right) drift inside the pill over a constant baseline glow.
-    fn aurora_wash(&self, bands: [f32; 3], reduce_motion: bool) -> AnyElement {
+    /// Siri-style. Three hue-shifted glows (ember, red, rose; lows from the
+    /// left end, highs from the right) drift inside the pill over a constant
+    /// baseline glow.
+    fn aurora_wash(&self, bands: [f32; 3], chip_width: f32, reduce_motion: bool) -> AnyElement {
         let t = self.opened_at.elapsed().as_secs_f32();
-        // Positions sit inside the 172px resting chip, drift included.
-        let blobs = [
-            (30., bands[0], theme::AURORA_EMBER, 0.),
-            (85., bands[1], theme::SIGNAL_RED, 2.1),
-            (140., bands[2], theme::AURORA_ROSE, 4.2),
-        ];
-        let mid = f32::from(PILL_HEIGHT) / 2.;
-        div()
-            .absolute()
-            .inset_0()
-            .rounded_full()
-            .overflow_hidden()
-            .children(blobs.into_iter().filter_map(|(x, level, hue, seed)| {
-                // Below the floor the blob's glow reads as a smudge.
-                if level < AURORA_FLOOR {
-                    return None;
-                }
-                let drift = if reduce_motion {
-                    0.
-                } else {
-                    (t * 0.4 + seed).sin() * 16.
-                };
+        let drift = |seed: f32| {
+            if reduce_motion {
+                0.
+            } else {
+                (t * 0.4 + seed).sin() * 16.
+            }
+        };
+        // Below the floor a glow reads as a smudge.
+        let glow = |level: f32, hue: u32| {
+            (level >= AURORA_FLOOR).then(|| {
                 let intensity = (AURORA_BASELINE + level).min(1.);
-                let glow = rgba(hue | (intensity * 170.) as u32);
-                Some(
+                hue | (intensity * 170.) as u32
+            })
+        };
+        let wash_width = chip_width - 2. * CHIP_BORDER;
+        let cap_radius = f32::from(PILL_HEIGHT) / 2. - CHIP_BORDER;
+        // gpui clips children to rectangles, never to rounded corners, so a
+        // blurred blob near an end would show in the square corners outside
+        // the capsule. The end glows are gradients on capsule-shaped fills
+        // instead, which the renderer rounds itself.
+        let end_glow = |color: u32, hue: u32, reach: f32, from_left: bool| {
+            let reach = (reach / wash_width).clamp(0., 1.);
+            let (lit, clear) = (rgba(color), rgba(hue));
+            let gradient = if from_left {
+                linear_gradient(
+                    90.,
+                    linear_color_stop(lit, 0.),
+                    linear_color_stop(clear, reach),
+                )
+            } else {
+                linear_gradient(
+                    90.,
+                    linear_color_stop(clear, 1. - reach),
+                    linear_color_stop(lit, 1.),
+                )
+            };
+            div().absolute().inset_0().rounded_full().bg(gradient)
+        };
+        let lows = glow(bands[0], theme::AURORA_EMBER)
+            .map(|color| end_glow(color, theme::AURORA_EMBER, END_GLOW_REACH + drift(0.), true));
+        let highs = glow(bands[2], theme::AURORA_ROSE).map(|color| {
+            end_glow(
+                color,
+                theme::AURORA_ROSE,
+                END_GLOW_REACH + drift(4.2),
+                false,
+            )
+        });
+        // The middle blob never reaches the rounded ends, so a rectangle over
+        // the straight part of the capsule clips it correctly.
+        let mids = glow(bands[1], theme::SIGNAL_RED).map(|color| {
+            let center = wash_width / 2. + drift(2.1) - cap_radius;
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(cap_radius))
+                .right(px(cap_radius))
+                .overflow_hidden()
+                .child(
                     div()
                         .absolute()
-                        .left(px(x + drift - 4.))
-                        .top(px(mid - 4.))
+                        .left(px(center - 4.))
+                        .top(px(cap_radius - 4.))
                         .size(px(8.))
                         .rounded_full()
                         .shadow(vec![
-                            BoxShadow::new(px(0.), px(0.), glow.into())
+                            BoxShadow::new(px(0.), px(0.), rgba(color).into())
                                 .blur_radius(px(22.))
                                 .spread_radius(px(10.)),
                         ]),
                 )
-            }))
+        });
+        div()
+            .absolute()
+            .inset_0()
+            .children(lows)
+            .children(mids)
+            .children(highs)
             .into_any_element()
     }
 
@@ -633,15 +678,16 @@ fn pack_color(c: [f32; 3]) -> u32 {
 }
 
 /// The status/error text, right-aligned and muted: the grille carries the
-/// liveness, the word only names the phase.
+/// liveness, the word only names the phase. A text wider than the chip at
+/// its ceiling is cut with an ellipsis instead of running past the edge.
 fn status_label(text: String) -> AnyElement {
     div()
         .flex_1()
+        .min_w_0()
         .text_size(px(13.))
         .text_color(rgba(theme::TEXT_DIM | 0xFF))
         .text_right()
-        .whitespace_nowrap()
-        .overflow_hidden()
+        .truncate()
         .child(text)
         .into_any_element()
 }
@@ -824,17 +870,23 @@ impl Render for Pill {
             .child(
                 // Cross-fade the text on phase changes; the changing key
                 // restarts the fade.
-                div().flex_1().child(status_label(text)).with_animation(
-                    (
-                        "content-fade",
-                        phase_key(display) * 4
-                            + u64::from(error.is_some()) * 2
-                            + u64::from(download.is_some())
-                            + u64::from(starting) * 8,
+                // Without a zero minimum the label keeps its full text width
+                // and pushes past the chip.
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(status_label(text))
+                    .with_animation(
+                        (
+                            "content-fade",
+                            phase_key(display) * 4
+                                + u64::from(error.is_some()) * 2
+                                + u64::from(download.is_some())
+                                + u64::from(starting) * 8,
+                        ),
+                        Animation::new(CONTENT_FADE).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(delta),
                     ),
-                    Animation::new(CONTENT_FADE).with_easing(ease_out_quint()),
-                    |el, delta| el.opacity(delta),
-                ),
             );
         if let Some(since) = elapsed {
             let tag = language_tag_code(self.dictation.read(cx).locked_language.as_deref());
@@ -868,7 +920,7 @@ impl Render for Pill {
                     .map(|bands| self.aurora_edge(bands, reduce_motion))
                     .unwrap_or_default(),
             )
-            .children(aurora_bands.map(|bands| self.aurora_wash(bands, reduce_motion)))
+            .children(aurora_bands.map(|bands| self.aurora_wash(bands, chip_w, reduce_motion)))
             .child(content);
 
         // Enter rises in; the staged exit above sinks out along the same path.
