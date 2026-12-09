@@ -130,6 +130,11 @@ pub struct DaemonClient {
 pub struct ModelSelectionControl(Arc<Mutex<ModelSelection>>);
 
 impl ModelSelectionControl {
+    #[cfg(test)]
+    pub(crate) fn new(models: ModelSelection) -> Self {
+        Self(Arc::new(Mutex::new(models)))
+    }
+
     pub fn set(&self, models: ModelSelection) {
         let mut current = self.0.lock().unwrap();
         if *current != models {
@@ -137,7 +142,7 @@ impl ModelSelectionControl {
         }
     }
 
-    fn get(&self) -> ModelSelection {
+    pub(crate) fn get(&self) -> ModelSelection {
         self.0.lock().unwrap().clone()
     }
 }
@@ -643,6 +648,7 @@ impl Transport {
     }
 
     fn prepare_session(&mut self) {
+        self.observe_model_selection();
         if self.connected_models.as_ref() != Some(&self.models.get()) {
             self.drop_conn();
         }

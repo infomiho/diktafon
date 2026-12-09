@@ -35,6 +35,15 @@ Copyright 2024 Alibaba Cloud
 
 - Qwen source and license reference: https://huggingface.co/Qwen/Qwen3-0.6B/tree/c1899de289a04d12100db370d81485cdf75e47ca
 
+## Silero Lang Classifier 95
+
+Silero Lang Classifier 95 by Silero Team is licensed under the MIT License. Diktafon downloads the fp16 ONNX conversion published by `kawshikbuet17/realtime-language-detection-onnx` for automatic language detection.
+
+Copyright (c) 2020-present Silero Team
+
+- Silero source: https://github.com/snakers4/silero-models
+- ONNX conversion: https://huggingface.co/kawshikbuet17/realtime-language-detection-onnx/tree/394b86e6ac37569192754db2d76749f3fe72eb40
+
 ## transcribe.cpp
 
 transcribe.cpp 0.6.0, revision `fcdf11ce393741db1bf7a84c9d3b6d74c6684866`, is licensed under the MIT License.

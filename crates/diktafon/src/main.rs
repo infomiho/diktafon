@@ -19,6 +19,7 @@ mod playback;
 mod recordings;
 mod session;
 mod settings;
+mod slid;
 mod sounds;
 mod stats;
 mod statusbar;
@@ -34,7 +35,7 @@ use dictation::{Dictation, PhaseEvent};
 use diktafon_protocol::{Msg, socket_path};
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use gpui::{Entity, Global};
+use gpui::{AppContext, Entity, Global};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
@@ -138,11 +139,16 @@ impl HotkeyRebind {
     }
 }
 
+/// Emits change notifications when settings are modified outside the settings
+/// window (for example, switching active language from the menu bar popover).
+pub(crate) struct SettingsSignal;
+
 /// App-scoped gpui state; windows reach shared services through it.
 struct AppServices {
     dictation: Entity<Dictation>,
     hotkey: HotkeyRebind,
     models: transport::ModelSelectionControl,
+    settings_signal: Entity<SettingsSignal>,
 }
 
 impl Global for AppServices {}
@@ -174,24 +180,9 @@ fn main() -> Result<()> {
     }
 
     let mut loaded_settings = config::SessionSettings::read();
-    let healed_fields = |settings: &config::SessionSettings| {
-        (
-            settings.transcription_model.clone(),
-            settings.polishing_model.clone(),
-            settings.language.clone(),
-        )
-    };
-    let original = healed_fields(&loaded_settings);
-    let resolved_models = loaded_settings.models();
-    loaded_settings.transcription_model = resolved_models.transcription;
-    loaded_settings.polishing_model = resolved_models.polishing;
-    if loaded_settings.polishing_model == "apple-intelligence" && !apple_intelligence_available() {
-        loaded_settings.polishing_model = diktafon_protocol::DEFAULT_POLISHING_MODEL.into();
-    }
-    loaded_settings.normalize_language();
-    let language = loaded_settings.language.clone();
-    loaded_settings.match_models_to_language(&language);
-    if original != healed_fields(&loaded_settings) {
+    let original = loaded_settings.clone();
+    loaded_settings.normalize(Some(apple_intelligence_available()));
+    if original != loaded_settings {
         loaded_settings.save()?;
     }
     // Onboarding does the asking when it runs. Otherwise nothing else will,
@@ -384,6 +375,7 @@ fn main() -> Result<()> {
             pill::manage(cx, dictation.clone(), levels);
             updater::start(cx);
             statusbar::install(cx, &dictation, session_settings.clone(), reprocess);
+            let settings_signal = cx.new(|_| SettingsSignal);
             cx.set_global(AppServices {
                 dictation,
                 hotkey: HotkeyRebind {
@@ -393,6 +385,7 @@ fn main() -> Result<()> {
                     suspended: std::cell::Cell::new(false),
                 },
                 models: model_selection,
+                settings_signal,
             });
             let settings = session_settings.lock().unwrap();
             match settings.hotkey_behavior {

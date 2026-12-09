@@ -25,6 +25,8 @@ pub enum PhaseEvent {
     PolishingStarted,
     /// A chunk finished transcribing while the session is still running.
     Partial(String),
+    /// Language locked for the current session (pinned or detected).
+    LanguageLocked(String),
     /// The session produced a final text, an error, or nothing.
     SessionEnded {
         error: Option<String>,
@@ -64,6 +66,9 @@ pub struct Dictation {
     /// A spawned daemon is still loading its models (~6s); the wait after
     /// release belongs to the load, not to transcription.
     pub starting: bool,
+    /// Language locked for the current session, either pinned in multi-language
+    /// mode or detected mid-speech in Auto mode.
+    pub locked_language: Option<String>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -84,6 +89,7 @@ impl Dictation {
             outcome: None,
             starting: false,
             download: None,
+            locked_language: None,
         });
         cx.spawn({
             let entity = entity.clone();
@@ -104,6 +110,7 @@ impl Dictation {
         self.phase = match event {
             PhaseEvent::RecordingArmed => {
                 self.outcome = None;
+                self.locked_language = None;
                 Phase::Arming
             }
             PhaseEvent::RecordingStarted => {
@@ -117,6 +124,11 @@ impl Dictation {
                 self.partial.push_str(&text);
                 self.phase
             }
+            PhaseEvent::LanguageLocked(lang) if self.phase != Phase::Idle => {
+                self.locked_language = Some(lang);
+                self.phase
+            }
+            PhaseEvent::LanguageLocked(_) => self.phase,
             PhaseEvent::RecordingStopped => Phase::Transcribing,
             // Only a live session's polish matters; a stale frame from a
             // timed-out session must not flip Idle or a new Recording.

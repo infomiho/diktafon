@@ -41,12 +41,16 @@ struct Models {
 }
 
 enum PolishingBackend {
+    Disabled,
     LlamaCpp(Polisher),
     AppleIntelligence,
 }
 
 impl PolishingBackend {
     fn load(models_dir: &Path, selection: &ModelSelection) -> Result<Self> {
+        if selection.polishing.is_empty() {
+            return Ok(Self::Disabled);
+        }
         let polishing = model(&selection.polishing)?;
         match polishing.backend {
             ModelBackend::LlamaCpp => {
@@ -62,6 +66,7 @@ impl PolishingBackend {
 
     fn polish(&self, transcript: &str, config: &SessionConfig) -> Result<String> {
         match self {
+            Self::Disabled => Ok(transcript.to_string()),
             Self::LlamaCpp(polisher) => polisher.polish(transcript, &config.control_line),
             Self::AppleIntelligence => {
                 crate::apple_intelligence::polish(transcript, &config.apple_prompt)
@@ -145,13 +150,18 @@ fn load_models(models_dir: &Path, selection: &ModelSelection) -> Result<Models> 
         asr_loaded,
         start.elapsed() - asr_loaded
     );
+    let polishing_languages = if selection.polishing.is_empty() {
+        Vec::new()
+    } else {
+        model(&selection.polishing)?.languages.clone()
+    };
     Ok(Models {
         asr,
         asr_languages: asr_model.languages.clone(),
         asr_backend,
         asr_device,
         polisher,
-        polishing_languages: model(&selection.polishing)?.languages.clone(),
+        polishing_languages,
     })
 }
 

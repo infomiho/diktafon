@@ -4,13 +4,14 @@
 //! daemon, cues, pasting, timings, and the phase events the UI mirrors — is
 //! decided here, so the lifecycle can be read in one place.
 
-use crate::capture::{Recorder, Session};
+use crate::capture::{AutoLanguageGate, ChunkRouter, Recorder, Session};
 use crate::config::{HotkeyBehavior, SessionSettings};
 use crate::dictation::PhaseEvent;
 use crate::permissions;
-use crate::transport::DaemonClient;
+use crate::slid::LanguageIdentifier;
+use crate::transport::{DaemonClient, ModelSelectionControl};
 use crate::{muting, paste, sounds, stats};
-use diktafon_protocol::Msg;
+use diktafon_protocol::{Msg, SessionConfig};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -112,6 +113,8 @@ pub struct Dictations {
     /// Which physical key types "v" under the current layout, refreshed by the
     /// UI thread as each dictation arms.
     v_keycode: Arc<AtomicU32>,
+    /// Lazily initialized Silero 95 classifier, only loaded in Auto mode.
+    slid: Arc<Mutex<Option<LanguageIdentifier>>>,
     live: Option<Live>,
 }
 
@@ -130,6 +133,10 @@ impl Dictations {
                 None
             }
         };
+        let slid = Arc::new(Mutex::new(None));
+        if settings.lock().unwrap().is_auto_detect_active() {
+            LanguageIdentifier::warm_in_background(slid.clone());
+        }
         Self {
             recorder,
             daemon,
@@ -137,6 +144,7 @@ impl Dictations {
             settings,
             phases,
             v_keycode,
+            slid,
             live: None,
         }
     }
@@ -193,36 +201,80 @@ impl Dictations {
         let pressed_at = Instant::now();
         // Before the recorder: the daemon may have to be spawned and load its
         // models, and that runs while the user is still speaking.
-        let (mut config, preferred_input, recording) = {
+        let (
+            auto_mode,
+            pinned_language,
+            configured,
+            fallback,
+            mut config,
+            preferred_input,
+            recording,
+        ) = {
             let settings = self.settings.lock().unwrap();
+            let auto_mode = settings.is_auto_detect_active();
+            let pinned_language = initial_locked_language(&settings);
+            let configured: Vec<String> = settings
+                .languages
+                .iter()
+                .map(|profile| profile.language.clone())
+                .collect();
+            let fallback = settings.active_profile().language;
             (
+                auto_mode,
+                pinned_language,
+                configured,
+                fallback,
                 settings.session(),
                 settings.preferred_input().map(str::to_owned),
                 settings.retain_recordings.then(crate::recordings::new_name),
             )
         };
-        // The daemon stamps this name into the history entry; the matching WAV
-        // is written at release. Empty when retention is off.
-        config.recording = recording.as_deref().unwrap_or_default().to_owned();
-        let _ = self.daemon.chunk_tx.send(Msg::Start(config));
-        let session = match self.recorder.start(
-            self.daemon.chunk_tx.clone(),
-            preferred_input.as_deref(),
-            recording.is_some(),
-        ) {
-            Ok(session) => session,
-            Err(e) => {
-                // The daemon is already holding the session started above;
-                // without a Cancel it would wait for audio never coming.
-                let _ = self.daemon.chunk_tx.send(Msg::Cancel);
-                eprintln!("failed to start recording: {e:#}");
-                self.play(sounds::Cue::Error);
-                self.emit(PhaseEvent::RecordingArmed);
-                self.ended(Some("Microphone unavailable".into()), false);
-                return;
-            }
+        let recording_name = recording.as_deref().unwrap_or_default().to_owned();
+        let router = if auto_mode {
+            LanguageIdentifier::warm_in_background(self.slid.clone());
+            let slid = self.slid.clone();
+            let settings = self.settings.clone();
+            let models = self.daemon.models.clone();
+            let phases = self.phases.clone();
+            let rec_name = recording_name.clone();
+            ChunkRouter::Auto(AutoLanguageGate::new(
+                self.daemon.chunk_tx.clone(),
+                move |audio| {
+                    let detected = identify_or_fallback(&slid, audio, &configured, &fallback);
+                    println!("detected language: {detected}");
+                    apply_locked_language(&detected, &rec_name, &settings, &models, &phases, true)
+                },
+            ))
+        } else {
+            // The daemon stamps this name into the history entry; the matching WAV
+            // is written at release. Empty when retention is off.
+            config.recording = recording_name;
+            let _ = self.daemon.chunk_tx.send(Msg::Start(config));
+            ChunkRouter::Direct(self.daemon.chunk_tx.clone())
         };
+        let session =
+            match self
+                .recorder
+                .start(router, preferred_input.as_deref(), recording.is_some())
+            {
+                Ok(session) => session,
+                Err(e) => {
+                    if !auto_mode {
+                        // The daemon is already holding the session started above;
+                        // without a Cancel it would wait for audio never coming.
+                        let _ = self.daemon.chunk_tx.send(Msg::Cancel);
+                    }
+                    eprintln!("failed to start recording: {e:#}");
+                    self.play(sounds::Cue::Error);
+                    self.emit(PhaseEvent::RecordingArmed);
+                    self.ended(Some("Microphone unavailable".into()), false);
+                    return;
+                }
+            };
         self.emit(PhaseEvent::RecordingArmed);
+        if let Some(lang) = pinned_language {
+            self.emit(PhaseEvent::LanguageLocked(lang));
+        }
         // Stream::play() returning does not mean samples flow yet; wait so
         // slow mics don't eat first words. A queued release is handled next.
         if !session.wait_until_live(MIC_READY_TIMEOUT) {
@@ -366,6 +418,64 @@ impl Dictations {
     }
 }
 
+fn initial_locked_language(settings: &SessionSettings) -> Option<String> {
+    if settings.languages.len() <= 1 || settings.is_auto_detect_active() {
+        return None;
+    }
+    Some(settings.active_profile().language)
+}
+
+fn identify_or_fallback(
+    slid: &Arc<Mutex<Option<LanguageIdentifier>>>,
+    audio: &[f32],
+    configured: &[String],
+    fallback: &str,
+) -> String {
+    if crate::slid::trim_leading_silence(audio).is_empty() {
+        return fallback.to_string();
+    }
+    let mut guard = slid.lock().unwrap();
+    if guard.is_none() {
+        match LanguageIdentifier::load_cached() {
+            Ok(Some(identifier)) => *guard = Some(identifier),
+            Ok(None) => return fallback.to_string(),
+            Err(e) => {
+                eprintln!("loading language detector failed: {e:#}");
+                return fallback.to_string();
+            }
+        }
+    }
+    guard
+        .as_mut()
+        .map(|identifier| identifier.identify_language(audio, configured, fallback))
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn apply_locked_language(
+    locked_lang: &str,
+    recording: &str,
+    settings: &Arc<Mutex<SessionSettings>>,
+    models: &ModelSelectionControl,
+    phases: &futures::channel::mpsc::UnboundedSender<PhaseEvent>,
+    persist: bool,
+) -> SessionConfig {
+    let (mut config, locked_models) = {
+        let mut guard = settings.lock().unwrap();
+        let changed = guard.record_detected_language(locked_lang);
+        if changed
+            && persist
+            && let Err(e) = guard.save()
+        {
+            eprintln!("saving detected language failed: {e:#}");
+        }
+        (guard.session(), guard.models())
+    };
+    config.recording = recording.to_owned();
+    models.set(locked_models);
+    let _ = phases.unbounded_send(PhaseEvent::LanguageLocked(config.language.clone()));
+    config
+}
+
 /// Speech time only: the wait for the microphone belongs to arming, not to
 /// how long the user spoke.
 fn recording_secs(pressed_at: Instant, mic_ready_ms: u64, stopped_at: Instant) -> f32 {
@@ -451,5 +561,57 @@ mod tests {
             recording_secs(pressed, 200, pressed + Duration::from_millis(100)),
             0.0
         );
+    }
+
+    #[test]
+    fn locking_detected_language_updates_settings_models_and_emits_phase() {
+        let mut initial = SessionSettings::default();
+        initial.add_language("hr");
+        assert!(initial.is_auto_detect_active());
+        assert_eq!(initial.session().language, "en");
+
+        let models = ModelSelectionControl::new(initial.models());
+        let settings = Arc::new(Mutex::new(initial));
+        let (phase_tx, mut phase_rx) = futures::channel::mpsc::unbounded();
+
+        let config = apply_locked_language("hr", "clip.wav", &settings, &models, &phase_tx, false);
+
+        assert_eq!(config.language, "hr");
+        assert_eq!(config.recording, "clip.wav");
+        assert_eq!(
+            models.get(),
+            diktafon_protocol::ModelSelection {
+                transcription: diktafon_protocol::CROATIAN_TRANSCRIPTION_MODEL.into(),
+                polishing: diktafon_protocol::CROATIAN_POLISHING_MODEL.into(),
+            }
+        );
+        let locked_settings = settings.lock().unwrap();
+        assert_eq!(
+            locked_settings.active_language,
+            crate::config::AUTO_LANGUAGE
+        );
+        assert_eq!(locked_settings.language, "hr");
+
+        let event = phase_rx.try_recv().unwrap();
+        assert!(matches!(event, PhaseEvent::LanguageLocked(lang) if lang == "hr"));
+    }
+
+    #[test]
+    fn initial_locked_language_only_triggers_for_multi_language_pinned_mode() {
+        let mut settings = SessionSettings::default();
+        assert_eq!(initial_locked_language(&settings), None);
+
+        settings.add_language("hr");
+        assert!(settings.is_auto_detect_active());
+        assert_eq!(initial_locked_language(&settings), None);
+
+        settings.set_active_language("en");
+        assert_eq!(initial_locked_language(&settings).as_deref(), Some("en"));
+
+        settings.set_active_language("hr");
+        assert_eq!(initial_locked_language(&settings).as_deref(), Some("hr"));
+
+        settings.set_auto_detect(false);
+        assert_eq!(initial_locked_language(&settings).as_deref(), Some("hr"));
     }
 }

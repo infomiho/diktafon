@@ -61,6 +61,8 @@ const ENTER: Duration = Duration::from_millis(260);
 const EXIT_CONTENT: Duration = Duration::from_millis(130);
 const EXIT: Duration = Duration::from_millis(330);
 const CONTENT_FADE: Duration = Duration::from_millis(150);
+const LANG_REVEAL: Duration = Duration::from_millis(180);
+const LANG_REVEAL_TRAVEL: f32 = 3.;
 /// Aurora glow floor while recording: the wash never goes fully dark, so
 /// quiet moments read as embers rather than the effect blinking off.
 const AURORA_BASELINE: f32 = 0.22;
@@ -292,6 +294,9 @@ pub struct Pill {
     /// The meter's global auto-sensitivity gain (see SENS_DOWN), shared
     /// across sessions via manage().
     sens: Sens,
+    /// True when recording began with no locked language (Auto mode), so a
+    /// mid-recording lock plays the reveal animation instead of appearing flat.
+    animate_lang_reveal: bool,
 }
 
 /// The auto-sensitivity gain, shared by every Pill the manager opens.
@@ -331,6 +336,7 @@ impl Pill {
             chip_width: CHIP_MIN,
             aurora_smooth: [0.; 3],
             sens,
+            animate_lang_reveal: false,
         }
     }
 
@@ -640,6 +646,38 @@ fn status_label(text: String) -> AnyElement {
         .into_any_element()
 }
 
+fn language_tag_code(locked_language: Option<&str>) -> Option<String> {
+    let code = locked_language?.trim();
+    (!code.is_empty()).then(|| code.to_ascii_uppercase())
+}
+
+fn language_tag(code: String, animate: bool, reduce_motion: bool) -> AnyElement {
+    let tag = div()
+        .flex_none()
+        .font_family(theme::FONT_MONO)
+        .text_size(px(11.))
+        .text_color(rgba(theme::TEXT_DIM | 0xFF))
+        .whitespace_nowrap()
+        .child(code);
+    if !animate {
+        return tag.into_any_element();
+    }
+    tag.with_animation(
+        "lang-tag-reveal",
+        Animation::new(LANG_REVEAL).with_easing(ease_out_quint()),
+        move |el, delta| {
+            if reduce_motion {
+                el.opacity(delta)
+            } else {
+                el.relative()
+                    .top(px(LANG_REVEAL_TRAVEL * (1. - delta)))
+                    .opacity(delta)
+            }
+        },
+    )
+    .into_any_element()
+}
+
 /// Elapsed time with every glyph in its own fixed-width cell: proportional
 /// digits vary in width, so even a right-aligned plain string shifts as the
 /// digits change. Cells pin each glyph in place.
@@ -693,6 +731,7 @@ impl Render for Pill {
         };
         if display == Phase::Recording && self.recording_since.is_none() {
             self.recording_since = Some(std::time::Instant::now());
+            self.animate_lang_reveal = self.dictation.read(cx).locked_language.is_none();
         }
         let outcome = self.dictation.read(cx).outcome.clone();
         let error = match (&outcome, phase) {
@@ -798,7 +837,17 @@ impl Render for Pill {
                 ),
             );
         if let Some(since) = elapsed {
-            content = content.child(time_readout(since));
+            let tag = language_tag_code(self.dictation.read(cx).locked_language.as_deref());
+            let readout = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .children(
+                    tag.map(|code| language_tag(code, self.animate_lang_reveal, reduce_motion)),
+                )
+                .child(time_readout(since));
+            content = content.child(readout);
         }
 
         // The chip fades via explicit color alphas rather than element
@@ -833,5 +882,19 @@ impl Render for Pill {
                 move |el, delta| el.opacity(delta).top(px(TOP_PAD + TRAVEL * (1.0 - delta))),
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_tag_code_formats_non_empty_codes_as_uppercase() {
+        assert_eq!(language_tag_code(None), None);
+        assert_eq!(language_tag_code(Some("")), None);
+        assert_eq!(language_tag_code(Some("   ")), None);
+        assert_eq!(language_tag_code(Some("hr")).as_deref(), Some("HR"));
+        assert_eq!(language_tag_code(Some(" en ")).as_deref(), Some("EN"));
     }
 }

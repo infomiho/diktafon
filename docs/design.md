@@ -122,6 +122,18 @@ components:
     backgroundColor: "{surface} @ 91%"
     borderColor: "{outline} @ 13%"
     meter: the mark's grille extended to 5x3 dots  # red rides the voice; white scan transcribing; magenta twinkle polishing
+  menubar-popover:
+    width: 288px               # height fits content, anchored below the status item
+    padding: 6px
+    rounded: 14px
+    backgroundColor: "{surface}"
+    borderColor: "{outline} @ 13%"
+    separation: spacing and surface steps only, no divider lines
+    language-section: hidden with 1 language, shown above footer actions with 2+ languages, scrollable past 180px
+  models-language-list:
+    container: bordered "{surface}" card with 1px "{outline}" row dividers
+    row-header: language name, mono code badge, mono model summary, trailing chevron
+    expanded-body: "{background} @ 48%" with transcription and polishing sub-blocks, one expanded at a time
 ---
 
 # Signal

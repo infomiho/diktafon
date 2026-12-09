@@ -29,9 +29,13 @@ pub fn write(
     let asr_model = crate::manifest::model(&selection.transcription)
         .map(|model| model.name.clone())
         .unwrap_or_else(|_| selection.transcription.clone());
-    let llm_model = crate::manifest::model(&selection.polishing)
-        .map(|model| model.name.clone())
-        .unwrap_or_else(|_| selection.polishing.clone());
+    let llm_model = if selection.polishing.is_empty() {
+        "Off".to_string()
+    } else {
+        crate::manifest::model(&selection.polishing)
+            .map(|model| model.name.clone())
+            .unwrap_or_else(|_| selection.polishing.clone())
+    };
     let status = Status {
         pid: std::process::id(),
         models_loaded,

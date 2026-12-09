@@ -7,7 +7,138 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use transcribe_rs::vad::{SileroVad, SmoothedVad, Vad};
 
-use diktafon_protocol::{Msg, TARGET_RATE};
+use diktafon_protocol::{Msg, SessionConfig, TARGET_RATE};
+
+/// Speech duration accumulated before triggering mid-speech language detection
+/// (2.8 s at 16 kHz).
+pub const MID_SPEECH_TRIGGER_SAMPLES: usize = (TARGET_RATE as usize * 28) / 10;
+
+/// Routes captured chunks to the daemon either directly (pinned language) or
+/// through an [`AutoLanguageGate`] that buffers until the spoken language locks.
+pub enum ChunkRouter {
+    Direct(mpsc::Sender<Msg>),
+    Auto(AutoLanguageGate),
+}
+
+impl ChunkRouter {
+    fn on_frame(&mut self, frame: &[f32], in_speech: bool) {
+        if let ChunkRouter::Auto(gate) = self {
+            gate.on_frame(frame, in_speech);
+        }
+    }
+
+    fn push_chunk(&mut self, piece: Vec<f32>) {
+        match self {
+            ChunkRouter::Direct(tx) => {
+                let _ = tx.send(Msg::Chunk(piece));
+            }
+            ChunkRouter::Auto(gate) => gate.push_chunk(piece),
+        }
+    }
+
+    fn finish(&mut self) {
+        match self {
+            ChunkRouter::Direct(tx) => {
+                let _ = tx.send(Msg::Flush);
+            }
+            ChunkRouter::Auto(gate) => gate.finish(),
+        }
+    }
+
+    fn cancel(&mut self) {
+        match self {
+            ChunkRouter::Direct(tx) => {
+                let _ = tx.send(Msg::Cancel);
+            }
+            ChunkRouter::Auto(gate) => gate.cancel(),
+        }
+    }
+}
+
+type LockCallback = Box<dyn FnOnce(&[f32]) -> SessionConfig + Send>;
+
+/// Buffers daemon start and any early chunks in Auto mode until enough speech
+/// has arrived to run language identification once, or until the session ends.
+pub struct AutoLanguageGate {
+    chunk_tx: mpsc::Sender<Msg>,
+    speech_audio: Vec<f32>,
+    raw_fallback: Vec<f32>,
+    pending_chunks: Vec<Vec<f32>>,
+    on_lock: Option<LockCallback>,
+}
+
+impl AutoLanguageGate {
+    pub fn new(
+        chunk_tx: mpsc::Sender<Msg>,
+        on_lock: impl FnOnce(&[f32]) -> SessionConfig + Send + 'static,
+    ) -> Self {
+        Self {
+            chunk_tx,
+            speech_audio: Vec::new(),
+            raw_fallback: Vec::new(),
+            pending_chunks: Vec::new(),
+            on_lock: Some(Box::new(on_lock)),
+        }
+    }
+
+    fn is_locked(&self) -> bool {
+        self.on_lock.is_none()
+    }
+
+    pub fn on_frame(&mut self, frame: &[f32], in_speech: bool) {
+        if self.is_locked() {
+            return;
+        }
+        let max_raw = crate::slid::MAX_SPEECH_SAMPLES;
+        if self.raw_fallback.len() < max_raw {
+            let take = (max_raw - self.raw_fallback.len()).min(frame.len());
+            self.raw_fallback.extend_from_slice(&frame[..take]);
+        }
+        if in_speech {
+            self.speech_audio.extend_from_slice(frame);
+            if self.speech_audio.len() >= MID_SPEECH_TRIGGER_SAMPLES {
+                self.lock_now();
+            }
+        }
+    }
+
+    pub fn push_chunk(&mut self, piece: Vec<f32>) {
+        if self.is_locked() {
+            let _ = self.chunk_tx.send(Msg::Chunk(piece));
+        } else {
+            self.pending_chunks.push(piece);
+        }
+    }
+
+    pub fn finish(&mut self) {
+        self.lock_now();
+        let _ = self.chunk_tx.send(Msg::Flush);
+    }
+
+    pub fn cancel(&mut self) {
+        if self.is_locked() {
+            let _ = self.chunk_tx.send(Msg::Cancel);
+        }
+    }
+
+    fn lock_now(&mut self) {
+        let Some(on_lock) = self.on_lock.take() else {
+            return;
+        };
+        let audio = if !self.speech_audio.is_empty() {
+            &self.speech_audio
+        } else {
+            &self.raw_fallback
+        };
+        let config = on_lock(audio);
+        self.speech_audio = Vec::new();
+        self.raw_fallback = Vec::new();
+        let _ = self.chunk_tx.send(Msg::Start(config));
+        for piece in self.pending_chunks.drain(..) {
+            let _ = self.chunk_tx.send(Msg::Chunk(piece));
+        }
+    }
+}
 
 /// Also the level-meter frame interval, so ~30 FPS.
 const MONITOR_TICK: Duration = Duration::from_millis(33);
@@ -223,7 +354,7 @@ impl Recorder {
     /// archive; without retention that buffer would be built and thrown away.
     pub fn start(
         &mut self,
-        chunk_tx: mpsc::Sender<Msg>,
+        mut router: ChunkRouter,
         preferred: Option<&str>,
         retain_audio: bool,
     ) -> Result<Session> {
@@ -277,11 +408,12 @@ impl Recorder {
                     let frame_size = chunker.frame_size();
                     let mut frames = frame_tail.chunks_exact(frame_size);
                     for frame in &mut frames {
-                        if let Some(piece) = chunker
+                        let piece = chunker
                             .push_frame(frame)
-                            .and_then(|chunk| pieces.push(chunk))
-                        {
-                            let _ = chunk_tx.send(Msg::Chunk(piece));
+                            .and_then(|chunk| pieces.push(chunk));
+                        router.on_frame(frame, chunker.in_speech());
+                        if let Some(piece) = piece {
+                            router.push_chunk(piece);
                         }
                     }
                     frame_tail = frames.remainder().to_vec();
@@ -289,18 +421,18 @@ impl Recorder {
                         if cancelled.load(Ordering::Relaxed) {
                             // Discard: the worker clears its parts and owes no
                             // result, so nothing can paste late.
-                            let _ = chunk_tx.send(Msg::Cancel);
+                            router.cancel();
                         } else {
                             if let Some(piece) = chunker
                                 .finish(&frame_tail)
                                 .and_then(|chunk| pieces.push(chunk))
                             {
-                                let _ = chunk_tx.send(Msg::Chunk(piece));
+                                router.push_chunk(piece);
                             }
                             if let Some(piece) = pieces.finish() {
-                                let _ = chunk_tx.send(Msg::Chunk(piece));
+                                router.push_chunk(piece);
                             }
-                            let _ = chunk_tx.send(Msg::Flush);
+                            router.finish();
                         }
                         *levels.lock().unwrap() = [0.0; LEVEL_BAR_COUNT];
                         break;
@@ -544,6 +676,10 @@ impl VadChunker {
 
     fn frame_size(&self) -> usize {
         self.vad.frame_size()
+    }
+
+    fn in_speech(&self) -> bool {
+        self.vad.in_speech()
     }
 
     /// Feed one frame; returns a finished chunk when a long-enough speech
@@ -1075,5 +1211,101 @@ mod silero_tests {
             speech_secs > clip_secs * 0.5 && speech_secs <= clip_secs,
             "{speech_secs}s of speech in a {clip_secs}s clip"
         );
+    }
+
+    #[test]
+    fn auto_gate_locks_once_mid_speech_and_flushes_buffered_chunks() {
+        let (tx, rx) = mpsc::channel();
+        let lock_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count_ref = lock_count.clone();
+        let mut gate = AutoLanguageGate::new(tx, move |audio| {
+            count_ref.fetch_add(1, Ordering::Relaxed);
+            assert!(audio.len() >= MID_SPEECH_TRIGGER_SAMPLES);
+            SessionConfig {
+                language: "hr".into(),
+                ..SessionConfig::default()
+            }
+        });
+
+        let frame = vec![0.1f32; 480];
+        // Silence frames do not trigger mid-speech lock.
+        for _ in 0..100 {
+            gate.on_frame(&frame, false);
+        }
+        assert_eq!(lock_count.load(Ordering::Relaxed), 0);
+
+        // Buffer a chunk before lock.
+        gate.push_chunk(vec![0.2f32; 1600]);
+        assert!(rx.try_recv().is_err());
+
+        // Feed enough speech frames to cross 2.8s.
+        let needed_frames = MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len());
+        for _ in 0..needed_frames {
+            gate.on_frame(&frame, true);
+        }
+        assert_eq!(lock_count.load(Ordering::Relaxed), 1);
+
+        // Further speech never re-runs detection.
+        for _ in 0..100 {
+            gate.on_frame(&frame, true);
+        }
+        assert_eq!(lock_count.load(Ordering::Relaxed), 1);
+
+        gate.push_chunk(vec![0.3f32; 1600]);
+        gate.finish();
+
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 4);
+        assert!(matches!(&msgs[0], Msg::Start(cfg) if cfg.language == "hr"));
+        assert!(matches!(&msgs[1], Msg::Chunk(c) if c[0] == 0.2));
+        assert!(matches!(&msgs[2], Msg::Chunk(c) if c[0] == 0.3));
+        assert!(matches!(&msgs[3], Msg::Flush));
+    }
+
+    #[test]
+    fn auto_gate_locks_on_release_for_short_clips() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = AutoLanguageGate::new(tx, |audio| {
+            assert_eq!(audio.len(), 480 * 10);
+            SessionConfig {
+                language: "en".into(),
+                ..SessionConfig::default()
+            }
+        });
+
+        let frame = vec![0.1f32; 480];
+        for _ in 0..10 {
+            gate.on_frame(&frame, true);
+        }
+        gate.push_chunk(vec![0.5f32; 800]);
+        assert!(rx.try_recv().is_err());
+
+        gate.finish();
+        let msgs: Vec<Msg> = rx.try_iter().collect();
+        assert_eq!(msgs.len(), 3);
+        assert!(matches!(&msgs[0], Msg::Start(cfg) if cfg.language == "en"));
+        assert!(matches!(&msgs[1], Msg::Chunk(c) if c[0] == 0.5));
+        assert!(matches!(&msgs[2], Msg::Flush));
+    }
+
+    #[test]
+    fn auto_gate_cancel_before_lock_sends_nothing_and_after_lock_sends_cancel() {
+        let (tx1, rx1) = mpsc::channel();
+        let mut gate1 = AutoLanguageGate::new(tx1, |_| panic!("must not lock on cancel"));
+        gate1.on_frame(&vec![0.1f32; 480], true);
+        gate1.cancel();
+        assert!(rx1.try_recv().is_err());
+
+        let (tx2, rx2) = mpsc::channel();
+        let mut gate2 = AutoLanguageGate::new(tx2, |_| SessionConfig::default());
+        let frame = vec![0.1f32; 480];
+        for _ in 0..MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
+            gate2.on_frame(&frame, true);
+        }
+        gate2.cancel();
+        let msgs: Vec<Msg> = rx2.try_iter().collect();
+        assert_eq!(msgs.len(), 2);
+        assert!(matches!(&msgs[0], Msg::Start(_)));
+        assert!(matches!(&msgs[1], Msg::Cancel));
     }
 }

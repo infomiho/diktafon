@@ -4,7 +4,10 @@
 //! prompt and language apply to the next dictation, the idle-unload time
 //! when the daemon restarts.
 
-use crate::config::{HotkeyBehavior, SessionSettings, catalog, transcription_languages};
+use crate::config::{
+    HotkeyBehavior, LANGUAGES, LanguageProfile, NO_POLISHING_MODEL, SessionSettings, catalog,
+    language_name, model_size_description, polishing_models_for, transcription_models_for,
+};
 use crate::control_line;
 use crate::icons::DiktafonIcon;
 use crate::permissions;
@@ -12,7 +15,7 @@ use crate::statusbar::DaemonStatus;
 use crate::updater::{self, UpdateCheck};
 use crate::{autostart, statusbar, theme};
 use chrono::{Datelike, Local, NaiveDate};
-use diktafon_protocol::{HistoryEntry, ModelSelection};
+use diktafon_protocol::HistoryEntry;
 use gpui::{
     Animation, AnimationExt, App, AppContext, Bounds, ClipboardItem, Context, Div, Entity,
     ParentElement, Render, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
@@ -26,77 +29,97 @@ use gpui_component::list::ListItem;
 use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, Icon, IndexPath, Root, Sizable, StyledExt, h_flex, v_flex};
+use gpui_component::{
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Root, Sizable, StyledExt, h_flex, v_flex,
+};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// Dropdown rows for a model picker, with each row's id, help line, and
-/// catalog languages at the same index.
+/// Dropdown rows for a model picker, with each row's id and help line at the
+/// same index.
 struct ModelOptions {
     ids: Vec<String>,
     labels: Vec<SharedString>,
     descriptions: Vec<String>,
-    languages: Vec<Vec<String>>,
 }
 
-fn model_options(current: &str, category: &str, apple_available: bool) -> ModelOptions {
-    let catalog = catalog();
+fn transcription_options_for(lang: &str, current: &str) -> ModelOptions {
     let mut ids = Vec::new();
     let mut labels = Vec::new();
     let mut descriptions = Vec::new();
-    let mut languages = Vec::new();
-    for model in catalog.models.into_iter().filter(|model| {
-        model.category == category && (model.id != "apple-intelligence" || apple_available)
-    }) {
-        let size: u64 = model.files.iter().map(|file| file.size).sum();
-        let metadata = if model.files.is_empty() {
-            "Built into macOS. No download.".to_string()
-        } else {
-            let size = size as f64 / 1_000_000_000.0;
-            if size >= 1.0 {
-                format!("Size: {size:.2} GB")
-            } else {
-                format!("Size: {} MB", (size * 1_000.0).round() as u64)
-            }
-        };
+    for model in transcription_models_for(lang) {
+        descriptions.push(model_size_description(model));
         labels.push(model.name.clone().into());
-        descriptions.push(metadata);
-        languages.push(model.languages);
-        ids.push(model.id);
+        ids.push(model.id.clone());
     }
-    if !ids.iter().any(|id| id == current) && (current != "apple-intelligence" || apple_available) {
+    if !current.is_empty() && !ids.iter().any(|id| id == current) {
         ids.push(current.to_string());
         labels.push(format!("Unknown model ({current})").into());
         descriptions.push("This model is not available. Choose another model.".into());
-        languages.push(Vec::new());
     }
     ModelOptions {
         ids,
         labels,
         descriptions,
-        languages,
     }
 }
 
-/// Whether polishing is skipped for `language`, so the transcript is pasted
-/// raw. A polisher listing no languages is an unknown model, whose own help
-/// line already says it is unavailable.
-fn skips_polishing(polisher_languages: &[String], language: &str) -> bool {
-    let is_unknown = polisher_languages.is_empty();
-    !is_unknown && !polisher_languages.iter().any(|code| code == language)
+fn polishing_options_for(lang: &str, current: &str, apple_available: bool) -> ModelOptions {
+    let available = polishing_models_for(lang, apple_available);
+    if available.is_empty() {
+        return ModelOptions {
+            ids: Vec::new(),
+            labels: Vec::new(),
+            descriptions: Vec::new(),
+        };
+    }
+    let mut ids = Vec::new();
+    let mut labels = Vec::new();
+    let mut descriptions = Vec::new();
+    for model in available {
+        descriptions.push(model_size_description(model));
+        labels.push(model.name.clone().into());
+        ids.push(model.id.clone());
+    }
+    ids.push(NO_POLISHING_MODEL.into());
+    labels.push("Off".into());
+    descriptions.push("Pasted as transcribed.".into());
+    if !current.is_empty()
+        && current != "none"
+        && !ids.iter().any(|id| id == current)
+        && (current != "apple-intelligence" || apple_available)
+    {
+        ids.push(current.to_string());
+        labels.push(format!("Unknown model ({current})").into());
+        descriptions.push("This model is not available. Choose another model.".into());
+    }
+    ModelOptions {
+        ids,
+        labels,
+        descriptions,
+    }
 }
 
-fn language_name(code: &str) -> &str {
+fn all_language_options(current: &str) -> (Vec<String>, Vec<SharedString>, usize) {
+    let (codes, labels): (Vec<String>, Vec<SharedString>) = LANGUAGES
+        .iter()
+        .map(|(code, name)| {
+            (
+                (*code).to_string(),
+                format!("{name} ({})", code.to_uppercase()).into(),
+            )
+        })
+        .unzip();
+    let selected = codes.iter().position(|code| code == current).unwrap_or(0);
+    (codes, labels, selected)
+}
+
+fn remaining_languages(configured: &[LanguageProfile]) -> Vec<(&'static str, &'static str)> {
     LANGUAGES
         .iter()
-        .find(|(known, _)| *known == code)
-        .map_or(code, |(_, name)| name)
-}
-
-/// The polishing model's help line when it skips the selected language.
-fn polishing_skipped_notice(language: &str) -> String {
-    let language = language_name(language);
-    format!("Does not polish {language}. Dictation is pasted as transcribed.")
+        .copied()
+        .filter(|(code, _)| !configured.iter().any(|profile| profile.language == *code))
+        .collect()
 }
 fn open_third_party_notices() -> std::io::Result<()> {
     let executable = std::env::current_exe()?;
@@ -117,25 +140,6 @@ const DAEMON_POLL: std::time::Duration = std::time::Duration::from_millis(750);
 /// How often the Advanced pane re-reads the macOS grants, so a switch
 /// flipped in System Settings shows up while the sheet is open.
 const PERMISSIONS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
-/// Display names for every ISO 639-1 code a transcription model may list,
-/// in picker order.
-const LANGUAGES: &[(&str, &str)] = &[
-    ("en", "English"),
-    ("ar", "Arabic"),
-    ("zh", "Chinese"),
-    ("hr", "Croatian"),
-    ("nl", "Dutch"),
-    ("fr", "French"),
-    ("de", "German"),
-    ("el", "Greek"),
-    ("it", "Italian"),
-    ("ja", "Japanese"),
-    ("ko", "Korean"),
-    ("pl", "Polish"),
-    ("pt", "Portuguese"),
-    ("es", "Spanish"),
-    ("vi", "Vietnamese"),
-];
 
 /// The first dropdown row, standing for "no preference".
 const SYSTEM_DEFAULT_INPUT: &str = "System default";
@@ -163,22 +167,6 @@ fn microphone_options(
     }
     let selected = names.iter().position(|name| name == current).unwrap_or(0);
     (names, labels, selected)
-}
-
-/// Dropdown rows for the language picker: the languages the transcription
-/// model supports, in [`LANGUAGES`] order. Returns the codes parallel to the
-/// labels and the selected row, the first one when `current` is not listed.
-fn language_options(
-    supported: &[String],
-    current: &str,
-) -> (Vec<String>, Vec<SharedString>, usize) {
-    let (codes, labels): (Vec<String>, Vec<SharedString>) = LANGUAGES
-        .iter()
-        .filter(|(code, _)| supported.iter().any(|language| language == code))
-        .map(|(code, name)| (code.to_string(), format!("{name} ({code})").into()))
-        .unzip();
-    let selected = codes.iter().position(|code| code == current).unwrap_or(0);
-    (codes, labels, selected)
 }
 
 const IDLE_OPTIONS: &[(u64, &str)] = &[
@@ -357,18 +345,24 @@ pub struct SettingsWindow {
     /// Chosen value per axis of S1-mini's control line, in the order they
     /// appear in it.
     control: [usize; 3],
-    language_select: Entity<SelectState<SearchableVec<SharedString>>>,
+    languages: Vec<LanguageProfile>,
+    active_language: String,
+    auto_detect: bool,
+    apple_available: bool,
+    expanded_lang: Option<String>,
+    add_menu_open: bool,
+    syncing_selects: bool,
+    single_language_select: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Codes parallel to the dropdown items. Parallel indexing is only valid
     /// while the selects stay non-searchable: with `.searchable(true)` the
     /// selected index would point into the filtered list.
-    language_codes: Vec<String>,
+    single_language_codes: Vec<String>,
     transcription_select: Entity<SelectState<SearchableVec<SharedString>>>,
     transcription_ids: Vec<String>,
     transcription_descriptions: Vec<String>,
     polishing_select: Entity<SelectState<SearchableVec<SharedString>>>,
     polishing_ids: Vec<String>,
     polishing_descriptions: Vec<String>,
-    polishing_languages: Vec<Vec<String>>,
     apple_prompt_input: Entity<TextareaState>,
     idle_select: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Seconds parallel to the idle dropdown items.
@@ -486,14 +480,11 @@ impl SettingsWindow {
                 crate::apple_intelligence_available().then(|| "Available".to_string());
         }
         let apple_available = daemon_status.polishing_availability.as_deref() == Some("Available");
-        let resolved_models = current.models();
-        if current.transcription_model != resolved_models.transcription {
-            current.transcription_model = resolved_models.transcription;
-        }
-        if current.polishing_model == "apple-intelligence" && !apple_available {
-            current.polishing_model = diktafon_protocol::DEFAULT_POLISHING_MODEL.into();
+        let before = current.clone();
+        current.normalize(Some(apple_available));
+        if current != before {
             if let Err(error) = current.save() {
-                eprintln!("saving Apple Intelligence fallback failed: {error:#}");
+                eprintln!("saving normalized settings failed: {error:#}");
             }
             *settings.lock().unwrap() = current.clone();
             cx.global::<crate::AppServices>()
@@ -528,15 +519,19 @@ impl SettingsWindow {
         });
 
         let control = control_line::AXES.map(|axis| axis.index_in(&current.control_line));
+        let expanded_profile = current
+            .languages
+            .first()
+            .cloned()
+            .unwrap_or_else(|| LanguageProfile::default_for("en"));
+        let expanded_lang = Some(expanded_profile.language.clone());
 
-        let (language_codes, language_items, language_index) = language_options(
-            &transcription_languages(&current.transcription_model),
-            &current.language,
-        );
-        let language_select = cx.new(|cx| {
+        let (single_language_codes, single_language_items, single_language_index) =
+            all_language_options(&expanded_profile.language);
+        let single_language_select = cx.new(|cx| {
             SelectState::new(
-                SearchableVec::new(language_items),
-                Some(IndexPath::new(language_index)),
+                SearchableVec::new(single_language_items),
+                Some(IndexPath::new(single_language_index)),
                 window,
                 cx,
             )
@@ -546,43 +541,40 @@ impl SettingsWindow {
             ids: transcription_ids,
             labels: transcription_items,
             descriptions: transcription_descriptions,
-            ..
-        } = model_options(
-            &current.transcription_model,
-            "transcription",
-            apple_available,
+        } = transcription_options_for(
+            &expanded_profile.language,
+            &expanded_profile.transcription_model,
         );
         let transcription_index = transcription_ids
             .iter()
-            .position(|id| id == &current.transcription_model)
-            .unwrap();
+            .position(|id| id == &expanded_profile.transcription_model)
+            .unwrap_or(0);
         let transcription_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(transcription_items),
-                Some(IndexPath::new(transcription_index)),
+                (!transcription_ids.is_empty()).then(|| IndexPath::new(transcription_index)),
                 window,
                 cx,
             )
         });
+
         let ModelOptions {
             ids: polishing_ids,
             labels: polishing_items,
             descriptions: polishing_descriptions,
-            languages: polishing_languages,
-        } = model_options(&current.polishing_model, "polishing", apple_available);
+        } = polishing_options_for(
+            &expanded_profile.language,
+            &expanded_profile.polishing_model,
+            apple_available,
+        );
         let polishing_index = polishing_ids
             .iter()
-            .position(|id| id == &current.polishing_model)
-            .or_else(|| {
-                polishing_ids
-                    .iter()
-                    .position(|id| id == diktafon_protocol::DEFAULT_POLISHING_MODEL)
-            })
-            .unwrap();
+            .position(|id| id == &expanded_profile.polishing_model)
+            .unwrap_or(0);
         let polishing_select = cx.new(|cx| {
             SelectState::new(
                 SearchableVec::new(polishing_items),
-                Some(IndexPath::new(polishing_index)),
+                (!polishing_ids.is_empty()).then(|| IndexPath::new(polishing_index)),
                 window,
                 cx,
             )
@@ -722,6 +714,12 @@ impl SettingsWindow {
             cx.observe(&status, |_, _, cx| cx.notify()).detach();
         }
 
+        let settings_signal = cx.global::<crate::AppServices>().settings_signal.clone();
+        cx.observe_in(&settings_signal, window, |view, _, window, cx| {
+            view.sync_from_shared(window, cx);
+        })
+        .detach();
+
         // Settings apply as they change, macOS-style; there is no Save button.
 
         cx.subscribe(&history_search, |view, input, event: &InputEvent, cx| {
@@ -733,11 +731,21 @@ impl SettingsWindow {
         })
         .detach();
         cx.subscribe_in(
-            &language_select,
+            &single_language_select,
             window,
             |view, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                if view.syncing_selects {
+                    return;
+                }
                 let SelectEvent::Confirm(_) = event;
-                view.save(window, cx);
+                if let Some(code) = view
+                    .single_language_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .and_then(|index| view.single_language_codes.get(index.row).cloned())
+                {
+                    view.swap_single_language(&code, window, cx);
+                }
             },
         )
         .detach();
@@ -759,18 +767,44 @@ impl SettingsWindow {
             },
         )
         .detach();
-        for select in [&transcription_select, &polishing_select] {
-            cx.subscribe_in(
-                select,
-                window,
-                |view, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
-                    let SelectEvent::Confirm(_) = event;
-                    view.save(window, cx);
-                    cx.notify();
-                },
-            )
-            .detach();
-        }
+        cx.subscribe_in(
+            &transcription_select,
+            window,
+            |view, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                if view.syncing_selects {
+                    return;
+                }
+                let SelectEvent::Confirm(_) = event;
+                if let Some(id) = view
+                    .transcription_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .and_then(|index| view.transcription_ids.get(index.row).cloned())
+                {
+                    view.set_expanded_transcription_model(id, window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &polishing_select,
+            window,
+            |view, _, event: &SelectEvent<SearchableVec<SharedString>>, window, cx| {
+                if view.syncing_selects {
+                    return;
+                }
+                let SelectEvent::Confirm(_) = event;
+                if let Some(id) = view
+                    .polishing_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .and_then(|index| view.polishing_ids.get(index.row).cloned())
+                {
+                    view.set_expanded_polishing_model(id, window, cx);
+                }
+            },
+        )
+        .detach();
         cx.subscribe_in(
             &apple_prompt_input,
             window,
@@ -786,15 +820,21 @@ impl SettingsWindow {
             settings,
             section: Section::General,
             control,
-            language_select,
-            language_codes,
+            languages: current.languages,
+            active_language: current.active_language,
+            auto_detect: current.auto_detect,
+            apple_available,
+            expanded_lang,
+            add_menu_open: false,
+            syncing_selects: false,
+            single_language_select,
+            single_language_codes,
             transcription_select,
             transcription_ids,
             transcription_descriptions,
             polishing_select,
             polishing_ids,
             polishing_descriptions,
-            polishing_languages,
             apple_prompt_input,
             idle_select,
             idle_values,
@@ -845,27 +885,15 @@ impl SettingsWindow {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let defaults = SessionSettings::default();
         let control_line = control_line::compose(self.control[0], self.control[1], self.control[2]);
-        let language = self.selected_language(cx).unwrap_or(defaults.language);
         let idle_unload_secs = self
             .idle_select
             .read(cx)
             .selected_index(cx)
             .and_then(|index| self.idle_values.get(index.row).copied())
             .unwrap_or(defaults.idle_unload_secs);
-        let transcription_model = self
-            .transcription_select
-            .read(cx)
-            .selected_index(cx)
-            .and_then(|index| self.transcription_ids.get(index.row).cloned())
-            .unwrap_or(defaults.transcription_model);
-        let polishing_model = self
-            .polishing_select
-            .read(cx)
-            .selected_index(cx)
-            .and_then(|index| self.polishing_ids.get(index.row).cloned())
-            .unwrap_or(defaults.polishing_model);
+        let shared = self.settings.lock().unwrap().clone();
         let mut updated = SessionSettings {
-            language,
+            language: shared.language,
             control_line,
             apple_prompt: self.apple_prompt_input.read(cx).value().to_string(),
             idle_unload_secs,
@@ -875,93 +903,213 @@ impl SettingsWindow {
             hotkey: self.hotkey.clone(),
             hotkey_behavior: self.hotkey_behavior,
             input_device: self.selected_microphone(cx),
-            transcription_model,
-            onboarded: self.settings.lock().unwrap().onboarded,
-            polishing_model,
+            transcription_model: shared.transcription_model,
+            polishing_model: shared.polishing_model,
+            onboarded: shared.onboarded,
+            languages: self.languages.clone(),
+            active_language: self.active_language.clone(),
+            auto_detect: self.auto_detect,
         };
-        let previous_language = self.settings.lock().unwrap().language.clone();
-        updated.match_models_to_language(&previous_language);
+        updated.normalize(Some(self.apple_available));
+        self.languages = updated.languages.clone();
+        self.active_language = updated.active_language.clone();
+        self.auto_detect = updated.auto_detect;
+        self.refresh_expanded_selects(window, cx);
         let models = updated.models();
-        updated.transcription_model = models.transcription.clone();
-        updated.polishing_model = models.polishing.clone();
-        updated.normalize_language();
-        updated.match_models_to_language(&previous_language);
-        let models = updated.models();
-        self.select_models(&models, window, cx);
-        self.refresh_languages(&updated, window, cx);
         if let Err(e) = updated.save() {
             eprintln!("saving settings failed: {e:#}");
             return;
         }
         *self.settings.lock().unwrap() = updated;
         cx.global::<crate::AppServices>().models.set(models);
-    }
-
-    /// Point both model rows at `models`, which differ from the rows when a
-    /// language change picked the Croatian models.
-    fn select_models(
-        &mut self,
-        models: &ModelSelection,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let rows = [
-            (
-                &self.transcription_select,
-                &self.transcription_ids,
-                &models.transcription,
-            ),
-            (
-                &self.polishing_select,
-                &self.polishing_ids,
-                &models.polishing,
-            ),
-        ];
-        for (select, ids, id) in rows {
-            if let Some(row) = ids.iter().position(|known| known == id) {
-                select.update(cx, |select, cx| {
-                    select.set_selected_index(Some(IndexPath::new(row)), window, cx)
-                });
-            }
-        }
-    }
-
-    fn selected_language(&self, cx: &App) -> Option<String> {
-        self.language_select
-            .read(cx)
-            .selected_index(cx)
-            .and_then(|index| self.language_codes.get(index.row).cloned())
-    }
-
-    /// The notice replacing a polishing row's help line when that polisher
-    /// skips the selected language.
-    fn polishing_skipped_notice(&self, row: usize, cx: &App) -> Option<String> {
-        let language = self.selected_language(cx)?;
-        let polisher_languages = self.polishing_languages.get(row)?;
-        if !skips_polishing(polisher_languages, &language) {
-            return None;
-        }
-        Some(polishing_skipped_notice(&language))
-    }
-
-    /// Rebuild the language rows for the settings' transcription model and
-    /// select their language.
-    fn refresh_languages(
-        &mut self,
-        settings: &SessionSettings,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (codes, items, index) = language_options(
-            &transcription_languages(&settings.transcription_model),
-            &settings.language,
-        );
-        self.language_codes = codes;
-        self.language_select.update(cx, |select, cx| {
-            select.set_items(SearchableVec::new(items), window, cx);
-            select.set_selected_index(Some(IndexPath::new(index)), window, cx);
-        });
         cx.notify();
+    }
+
+    /// Re-reads language state when another surface (such as the menu bar
+    /// popover) updates `SessionSettings` while this window is open.
+    fn sync_from_shared(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shared = self.settings.lock().unwrap().clone();
+        if self.languages == shared.languages
+            && self.active_language == shared.active_language
+            && self.auto_detect == shared.auto_detect
+        {
+            return;
+        }
+        self.languages = shared.languages;
+        self.active_language = shared.active_language;
+        self.auto_detect = shared.auto_detect;
+        self.refresh_expanded_selects(window, cx);
+        cx.notify();
+    }
+
+    fn refresh_expanded_selects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(expanded) = &self.expanded_lang
+            && !self
+                .languages
+                .iter()
+                .any(|profile| &profile.language == expanded)
+        {
+            self.expanded_lang = self.languages.first().map(|p| p.language.clone());
+        }
+        let Some(lang) = self.expanded_lang.clone() else {
+            return;
+        };
+        let Some(profile) = self
+            .languages
+            .iter()
+            .find(|profile| profile.language == lang)
+            .cloned()
+        else {
+            return;
+        };
+        self.syncing_selects = true;
+
+        let (single_codes, single_items, single_index) = all_language_options(&profile.language);
+        self.single_language_codes = single_codes;
+        self.single_language_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(single_items), window, cx);
+            select.set_selected_index(Some(IndexPath::new(single_index)), window, cx);
+        });
+
+        let asr = transcription_options_for(&profile.language, &profile.transcription_model);
+        let asr_index = asr
+            .ids
+            .iter()
+            .position(|id| id == &profile.transcription_model)
+            .unwrap_or(0);
+        self.transcription_ids = asr.ids;
+        self.transcription_descriptions = asr.descriptions;
+        self.transcription_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(asr.labels), window, cx);
+            select.set_selected_index(
+                (!self.transcription_ids.is_empty()).then(|| IndexPath::new(asr_index)),
+                window,
+                cx,
+            );
+        });
+
+        let pol = polishing_options_for(
+            &profile.language,
+            &profile.polishing_model,
+            self.apple_available,
+        );
+        let pol_index = pol
+            .ids
+            .iter()
+            .position(|id| id == &profile.polishing_model)
+            .unwrap_or(0);
+        self.polishing_ids = pol.ids;
+        self.polishing_descriptions = pol.descriptions;
+        self.polishing_select.update(cx, |select, cx| {
+            select.set_items(SearchableVec::new(pol.labels), window, cx);
+            select.set_selected_index(
+                (!self.polishing_ids.is_empty()).then(|| IndexPath::new(pol_index)),
+                window,
+                cx,
+            );
+        });
+
+        self.syncing_selects = false;
+    }
+
+    fn toggle_expand_language(
+        &mut self,
+        lang: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_menu_open = false;
+        if self.expanded_lang.as_deref() == Some(lang.as_str()) {
+            self.expanded_lang = None;
+        } else {
+            self.expanded_lang = Some(lang);
+            self.refresh_expanded_selects(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn mutate_languages(&mut self, mutate: impl FnOnce(&mut SessionSettings) -> bool) -> bool {
+        let mut next = self.settings.lock().unwrap().clone();
+        next.languages = self.languages.clone();
+        next.active_language = self.active_language.clone();
+        next.auto_detect = self.auto_detect;
+        if !mutate(&mut next) {
+            return false;
+        }
+        self.languages = next.languages;
+        self.active_language = next.active_language;
+        self.auto_detect = next.auto_detect;
+        true
+    }
+
+    fn swap_single_language(&mut self, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.mutate_languages(|s| {
+            s.swap_single_language(lang);
+            true
+        });
+        self.expanded_lang = Some(lang.to_string());
+        self.add_menu_open = false;
+        self.save(window, cx);
+    }
+
+    fn add_language(&mut self, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mutate_languages(|s| s.add_language(lang)) {
+            return;
+        }
+        self.expanded_lang = Some(lang.to_string());
+        self.add_menu_open = false;
+        self.save(window, cx);
+    }
+
+    fn remove_language(&mut self, lang: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.mutate_languages(|s| s.remove_language(lang)) {
+            return;
+        }
+        self.expanded_lang = self.languages.first().map(|p| p.language.clone());
+        self.add_menu_open = false;
+        self.save(window, cx);
+    }
+
+    fn set_auto_detect(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.mutate_languages(|s| {
+            s.set_auto_detect(enabled);
+            true
+        });
+        self.save(window, cx);
+    }
+
+    fn set_expanded_transcription_model(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.expanded_lang.clone() else {
+            return;
+        };
+        if let Some(profile) = self.languages.iter_mut().find(|p| p.language == lang)
+            && profile.transcription_model != model_id
+        {
+            profile.transcription_model = model_id;
+            self.save(window, cx);
+        }
+    }
+
+    fn set_expanded_polishing_model(
+        &mut self,
+        model_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(lang) = self.expanded_lang.clone() else {
+            return;
+        };
+        if let Some(profile) = self.languages.iter_mut().find(|p| p.language == lang)
+            && profile.polishing_model != model_id
+        {
+            profile.polishing_model = model_id;
+            self.save(window, cx);
+        }
     }
 
     /// The device name behind the dropdown's selection; empty for the
@@ -1066,6 +1214,7 @@ impl SettingsWindow {
                         input.set_placeholder(search_placeholder(count), window, cx);
                     });
                 }
+                view.add_menu_open = false;
                 view.section = entry;
                 cx.notify();
             }))
@@ -1208,7 +1357,7 @@ impl SettingsWindow {
     /// name the gesture and its result with the current chord inline, so the
     /// choice explains itself (docs/mockups/settings.html).
     fn hotkey_behavior_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let caps = Self::hotkey_caps(&self.hotkey);
+        let caps = crate::keymap::hotkey_caps(&self.hotkey);
         let options = [
             (
                 HotkeyBehavior::Hold,
@@ -1334,31 +1483,6 @@ impl SettingsWindow {
         })
     }
 
-    /// One keycap label per chord token: modifier symbols, title-cased keys.
-    fn hotkey_caps(hotkey: &str) -> Vec<String> {
-        hotkey
-            .split('+')
-            .map(|token| match token.to_lowercase().as_str() {
-                "alt" | "option" => "⌥".to_string(),
-                "cmd" | "command" | "super" => "⌘".to_string(),
-                "ctrl" | "control" => "⌃".to_string(),
-                "shift" => "⇧".to_string(),
-                key => match crate::keymap::char_for_positional_token(key) {
-                    // Positional names render as the character the user's
-                    // layout prints on that key.
-                    Some(c) => c.to_uppercase().to_string(),
-                    None => {
-                        let mut chars = key.chars();
-                        match chars.next() {
-                            Some(first) => first.to_uppercase().chain(chars).collect(),
-                            None => String::new(),
-                        }
-                    }
-                },
-            })
-            .collect()
-    }
-
     fn capture_hotkey(
         &mut self,
         keystroke: &gpui::Keystroke,
@@ -1462,7 +1586,7 @@ impl SettingsWindow {
                     .child("Press new keys")
                     .into_any_element()
             } else {
-                Self::keycaps(Self::hotkey_caps(&self.hotkey)).into_any_element()
+                Self::keycaps(crate::keymap::hotkey_caps(&self.hotkey)).into_any_element()
             })
     }
 
@@ -1485,14 +1609,14 @@ impl SettingsWindow {
                             v_flex()
                                 .flex_1()
                                 .gap_2()
-                                .child(Self::field_label("Shape"))
+                                .child(Self::field_label("Structure"))
                                 .child(self.segmented(1, cx)),
                         )
                         .child(
                             v_flex()
                                 .flex_1()
                                 .gap_2()
-                                .child(Self::field_label("Written for"))
+                                .child(Self::field_label("Context"))
                                 .child(self.segmented(2, cx)),
                         ),
                 ),
@@ -1556,28 +1680,6 @@ impl SettingsWindow {
     /// The kit's field label and help text, for rows built by hand.
     fn field_label(text: &'static str) -> impl IntoElement {
         div().text_size(px(15.)).font_medium().child(text)
-    }
-
-    /// A pane subsection as a bordered card whose first row is the section
-    /// name in eyebrow style (small uppercase, muted): the size/case/color
-    /// step between the pane title and the 15px field labels, and the card
-    /// edge keeps the section's fields visibly one unit while scrolling.
-    /// Settled in docs/mockups/settings.html.
-    fn section_card(title: &'static str, cx: &App) -> Div {
-        v_flex()
-            .rounded_lg()
-            .border_1()
-            .border_color(cx.theme().border)
-            .bg(rgba(theme::SURFACE | 0xFF))
-            .p_5()
-            .gap_4()
-            .child(
-                div()
-                    .text_size(px(12.))
-                    .font_semibold()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(title.to_uppercase()),
-            )
     }
 
     /// A muted label on the left, a truncating mono value on the right; the
@@ -1822,7 +1924,20 @@ impl SettingsWindow {
             })
     }
 
-    fn models_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn eyebrow(title: &'static str, cx: &App) -> impl IntoElement {
+        div()
+            .text_size(px(12.))
+            .font_semibold()
+            .text_color(cx.theme().muted_foreground)
+            .child(title.to_uppercase())
+    }
+
+    fn language_row_body(
+        &self,
+        profile: &LanguageProfile,
+        multi: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let transcription_description = self
             .transcription_select
             .read(cx)
@@ -1830,52 +1945,285 @@ impl SettingsWindow {
             .and_then(|index| self.transcription_descriptions.get(index.row))
             .cloned()
             .unwrap_or_default();
-        let polishing_row = self
+        let has_polishers =
+            !polishing_models_for(&profile.language, self.apple_available).is_empty();
+        let polishing_description = self
             .polishing_select
             .read(cx)
             .selected_index(cx)
-            .map(|index| index.row);
-        let skipped_notice = polishing_row.and_then(|row| self.polishing_skipped_notice(row, cx));
-        let polishes = skipped_notice.is_none();
-        let polishing_field = field().label("Polishing model");
-        let polishing_field = match skipped_notice {
-            Some(notice) => polishing_field.description_fn(move |_, cx| {
-                div().text_color(cx.theme().warning).child(notice.clone())
-            }),
-            None => {
-                let description = polishing_row
-                    .and_then(|row| self.polishing_descriptions.get(row).cloned())
-                    .unwrap_or_default();
-                polishing_field.description(description)
-            }
-        };
-        let selected_polisher = polishing_row.and_then(|row| self.polishing_ids.get(row));
-        let uses_s1_prompt = polishes && selected_polisher.is_some_and(|id| id == "s1-mini-q4-k-m");
-        let uses_apple_prompt =
-            polishes && selected_polisher.is_some_and(|id| id == "apple-intelligence");
-        let transcription = Self::section_card("Transcription", cx).child(
-            Self::form()
-                .child(
+            .and_then(|index| self.polishing_descriptions.get(index.row))
+            .cloned()
+            .unwrap_or_default();
+        let uses_s1_prompt = has_polishers && profile.polishing_model == "s1-mini-q4-k-m";
+        let uses_apple_prompt = has_polishers && profile.polishing_model == "apple-intelligence";
+        let remove_lang = profile.language.clone();
+        let lang_display = language_name(&profile.language).to_string();
+
+        let mut body = v_flex()
+            .p(px(16.))
+            .gap(px(16.))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .bg(rgba(theme::BACKGROUND | 0x7A));
+
+        if !multi {
+            body = body.child(
+                Self::form().child(
+                    field()
+                        .label("Language")
+                        .child(Select::new(&self.single_language_select).large()),
+                ),
+            );
+        }
+
+        let transcription_block = v_flex()
+            .gap(px(12.))
+            .when(!multi, |el| {
+                el.pt(px(14.)).border_t_1().border_color(cx.theme().border)
+            })
+            .child(Self::eyebrow("Transcription", cx))
+            .child(
+                Self::form().child(
                     field()
                         .label("Transcription model")
                         .description(transcription_description)
                         .child(Select::new(&self.transcription_select).large()),
-                )
-                .child(
-                    field()
-                        .label("Language")
-                        .description("Choose the language you speak.")
-                        .child(Select::new(&self.language_select).large()),
                 ),
+            );
+
+        let mut polishing_block = v_flex()
+            .gap(px(12.))
+            .pt(px(14.))
+            .border_t_1()
+            .border_color(cx.theme().border)
+            .child(Self::eyebrow("Polishing", cx));
+
+        if has_polishers {
+            polishing_block = polishing_block
+                .child(
+                    Self::form().child(
+                        field()
+                            .label("Polishing model")
+                            .description(polishing_description)
+                            .child(Select::new(&self.polishing_select).large()),
+                    ),
+                )
+                .when(uses_s1_prompt, |block| {
+                    block.child(self.polishing_prompt(cx))
+                })
+                .when(uses_apple_prompt, |block| block.child(self.apple_prompt()));
+        } else {
+            polishing_block = polishing_block.child(
+                div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded_md()
+                    .bg(rgba(theme::BACKGROUND | 0xFF))
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .text_size(px(13.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!(
+                        "{lang_display} is pasted as transcribed. Polishing is not available for this language yet."
+                    )),
+            );
+        }
+
+        body = body.child(transcription_block).child(polishing_block);
+
+        if multi {
+            body = body.child(
+                h_flex().justify_end().child(
+                    div()
+                        .id(SharedString::from(format!("remove-lang-{remove_lang}")))
+                        .px(px(8.))
+                        .py(px(5.))
+                        .rounded(px(4.))
+                        .text_size(px(13.))
+                        .text_color(rgba(theme::TEXT_FAINT | 0xFF))
+                        .cursor_pointer()
+                        .hover(|el| {
+                            el.text_color(rgba(theme::SIGNAL_RED | 0xFF))
+                                .bg(rgba(theme::SIGNAL_RED | 0x1A))
+                        })
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.remove_language(&remove_lang, window, cx);
+                        }))
+                        .child(format!("Remove {lang_display}")),
+                ),
+            );
+        }
+
+        body
+    }
+
+    fn models_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let multi = self.languages.len() >= 2;
+        let remaining = remaining_languages(&self.languages);
+        let can_add = !remaining.is_empty();
+
+        let mut stack = v_flex().gap(px(20.));
+
+        if multi {
+            stack = stack.child(Self::control_row(
+                "Detect language automatically",
+                "Switches while you speak. Only one language stays in memory at a time.",
+                Switch::new("auto-detect")
+                    .large()
+                    .checked(self.auto_detect)
+                    .on_click(cx.listener(|view, checked: &bool, window, cx| {
+                        view.set_auto_detect(*checked, window, cx);
+                    })),
+                cx,
+            ));
+        }
+
+        let lang_list = v_flex()
+            .rounded_lg()
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(rgba(theme::SURFACE | 0xFF))
+            .overflow_hidden()
+            .children(self.languages.iter().enumerate().map(|(index, profile)| {
+                let expanded = self.expanded_lang.as_deref() == Some(profile.language.as_str());
+                let code_upper = profile.language.to_uppercase();
+                let name = language_name(&profile.language).to_string();
+                let summary = profile.summary_line(self.apple_available);
+                let toggle_code = profile.language.clone();
+
+                v_flex()
+                    .when(index > 0, |el| {
+                        el.border_t_1().border_color(cx.theme().border)
+                    })
+                    .child(
+                        h_flex()
+                            .id(("lang-row", index))
+                            .w_full()
+                            .px(px(16.))
+                            .py(px(14.))
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .cursor_pointer()
+                            .hover(|el| el.bg(rgba(theme::SURFACE_RAISED | 0xFF)))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.toggle_expand_language(toggle_code.clone(), window, cx);
+                            }))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        h_flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_size(px(15.))
+                                                    .font_medium()
+                                                    .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
+                                                    .child(name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(theme::FONT_MONO)
+                                                    .text_size(px(11.))
+                                                    .text_color(rgba(theme::TEXT_DIM | 0xFF))
+                                                    .bg(rgba(theme::SURFACE_RAISED | 0xFF))
+                                                    .border_1()
+                                                    .border_color(rgba(theme::HAIRLINE | 0x22))
+                                                    .rounded(px(4.))
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .child(code_upper),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(12.))
+                                            .text_color(rgba(theme::TEXT_DIM | 0xFF))
+                                            .truncate()
+                                            .child(summary),
+                                    ),
+                            )
+                            .child(
+                                Icon::new(if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(14.))
+                                .text_color(rgba(theme::TEXT_FAINT | 0xFF)),
+                            ),
+                    )
+                    .when(expanded, |row| {
+                        row.child(self.language_row_body(profile, multi, cx))
+                    })
+            }));
+
+        let mut add_block = v_flex().gap_2().child(
+            h_flex().child(
+                Button::new("add-language-btn")
+                    .label("Add language")
+                    .outline()
+                    .h(theme::CONTROL_HEIGHT)
+                    .disabled(!can_add)
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.add_menu_open = !view.add_menu_open;
+                        cx.notify();
+                    })),
+            ),
         );
-        let polishing = Self::section_card("Polishing", cx)
-            .child(
-                Self::form()
-                    .child(polishing_field.child(Select::new(&self.polishing_select).large())),
-            )
-            .when(uses_s1_prompt, |card| card.child(self.polishing_prompt(cx)))
-            .when(uses_apple_prompt, |card| card.child(self.apple_prompt()));
-        v_flex().gap_8().child(transcription).child(polishing)
+
+        if self.add_menu_open && can_add {
+            add_block =
+                add_block.child(
+                    div()
+                        .id("add-language-picker")
+                        .w(px(240.))
+                        .max_h(px(220.))
+                        .overflow_y_scroll()
+                        .p(px(6.))
+                        .rounded_lg()
+                        .bg(rgba(theme::SURFACE_RAISED | 0xFF))
+                        .border_1()
+                        .border_color(rgba(theme::HAIRLINE | 0x59))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(remaining.into_iter().enumerate().map(
+                            |(index, (code, name))| {
+                                div()
+                                    .id(("pick-add-lang", index))
+                                    .w_full()
+                                    .h(px(32.))
+                                    .px(px(10.))
+                                    .rounded(px(4.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .text_size(px(13.))
+                                    .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
+                                    .cursor_pointer()
+                                    .hover(|el| el.bg(rgba(theme::RAISED_HOVER | 0xFF)))
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.add_language(code, window, cx);
+                                    }))
+                                    .child(name)
+                                    .child(
+                                        div()
+                                            .font_family(theme::FONT_MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgba(theme::TEXT_FAINT | 0xFF))
+                                            .child(code.to_uppercase()),
+                                    )
+                            },
+                        )),
+                );
+        }
+
+        stack.child(lang_list).child(add_block)
     }
 
     fn advanced_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1980,9 +2328,9 @@ impl SettingsWindow {
     fn model_display_name(id: &str) -> String {
         catalog()
             .models
-            .into_iter()
+            .iter()
             .find(|model| model.id == id)
-            .map(|model| model.name)
+            .map(|model| model.name.clone())
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -2725,7 +3073,7 @@ mod tests {
     fn every_catalog_transcription_language_has_a_name() {
         let transcription_models = catalog()
             .models
-            .into_iter()
+            .iter()
             .filter(|model| model.category == "transcription");
         for model in transcription_models {
             for language in &model.languages {
@@ -2742,7 +3090,7 @@ mod tests {
     fn every_polisher_lists_named_languages() {
         let polishers = catalog()
             .models
-            .into_iter()
+            .iter()
             .filter(|model| model.category == "polishing");
         for model in polishers {
             assert!(
@@ -2761,56 +3109,51 @@ mod tests {
     }
 
     #[test]
-    fn polishing_is_skipped_only_for_unlisted_languages() {
-        let english_only = vec!["en".to_string()];
-        assert!(!skips_polishing(&english_only, "en"));
-        assert!(skips_polishing(&english_only, "hr"));
+    fn polishing_options_filter_by_language_and_append_off() {
+        let en = polishing_options_for("en", diktafon_protocol::DEFAULT_POLISHING_MODEL, true);
+        assert!(en.ids.iter().any(|id| id == "s1-mini-q4-k-m"));
+        assert!(en.ids.iter().any(|id| id == "apple-intelligence"));
         assert!(
-            !skips_polishing(&[], "hr"),
-            "an unknown model keeps its own help"
+            !en.ids
+                .iter()
+                .any(|id| id == "diktafon-polisher-hr-1-q5-k-m")
         );
-    }
+        assert_eq!(en.ids.last().map(String::as_str), Some(NO_POLISHING_MODEL));
+        assert_eq!(en.labels.last().map(AsRef::as_ref), Some("Off"));
 
-    #[test]
-    fn catalog_polishers_skip_croatian() {
-        let ModelOptions { ids, languages, .. } = model_options(
-            diktafon_protocol::DEFAULT_POLISHING_MODEL,
-            "polishing",
-            true,
-        );
-        let languages_of = |id: &str| {
-            let row = ids.iter().position(|known| known == id).unwrap();
-            &languages[row]
-        };
-        assert!(!skips_polishing(languages_of("s1-mini-q4-k-m"), "en"));
-        assert!(skips_polishing(languages_of("s1-mini-q4-k-m"), "hr"));
-        assert!(skips_polishing(languages_of("apple-intelligence"), "hr"));
-    }
-
-    #[test]
-    fn unknown_polisher_row_lists_no_languages() {
-        let ModelOptions { ids, languages, .. } =
-            model_options("retired-polisher", "polishing", false);
-        let row = ids.iter().position(|id| id == "retired-polisher").unwrap();
-        assert!(languages[row].is_empty());
-    }
-
-    #[test]
-    fn skipped_notice_names_the_language() {
+        let hr = polishing_options_for("hr", diktafon_protocol::CROATIAN_POLISHING_MODEL, true);
         assert_eq!(
-            polishing_skipped_notice("hr"),
-            "Does not polish Croatian. Dictation is pasted as transcribed."
+            hr.ids,
+            vec![
+                diktafon_protocol::CROATIAN_POLISHING_MODEL.to_string(),
+                NO_POLISHING_MODEL.to_string()
+            ]
         );
+
+        let de = polishing_options_for("de", NO_POLISHING_MODEL, true);
+        assert!(de.ids.is_empty());
     }
 
     #[test]
-    fn language_options_filter_and_order() {
-        let supported = vec!["fr".to_string(), "en".to_string(), "de".to_string()];
-        let (codes, labels, selected) = language_options(&supported, "de");
-        assert_eq!(codes, vec!["en", "fr", "de"]);
-        let labels: Vec<&str> = labels.iter().map(|label| label.as_ref()).collect();
-        assert_eq!(labels, vec!["English (en)", "French (fr)", "German (de)"]);
-        assert_eq!(selected, 2);
+    fn remaining_languages_excludes_configured_profiles() {
+        let configured = vec![
+            LanguageProfile::default_for("en"),
+            LanguageProfile::default_for("hr"),
+        ];
+        let remaining = remaining_languages(&configured);
+        assert!(
+            !remaining
+                .iter()
+                .any(|(code, _)| *code == "en" || *code == "hr")
+        );
+        assert!(remaining.iter().any(|(code, _)| *code == "de"));
+    }
+
+    #[test]
+    fn all_language_options_preserve_order_and_select_current() {
+        let (codes, labels, selected) = all_language_options("hr");
+        assert_eq!(codes[selected], "hr");
+        assert_eq!(labels[selected].as_ref(), "Croatian (HR)");
     }
 
     #[test]
@@ -2833,31 +3176,20 @@ mod tests {
 
     #[test]
     fn apple_intelligence_is_only_offered_when_available() {
-        let unavailable = model_options(
-            diktafon_protocol::DEFAULT_POLISHING_MODEL,
-            "polishing",
-            false,
-        )
-        .ids;
+        let unavailable =
+            polishing_options_for("en", diktafon_protocol::DEFAULT_POLISHING_MODEL, false).ids;
         assert!(!unavailable.iter().any(|id| id == "apple-intelligence"));
 
-        let available = model_options(
-            diktafon_protocol::DEFAULT_POLISHING_MODEL,
-            "polishing",
-            true,
-        )
-        .ids;
+        let available =
+            polishing_options_for("en", diktafon_protocol::DEFAULT_POLISHING_MODEL, true).ids;
         assert!(available.iter().any(|id| id == "apple-intelligence"));
     }
 
     #[test]
     fn model_descriptions_are_brief() {
-        let descriptions = model_options(
-            diktafon_protocol::DEFAULT_TRANSCRIPTION_MODEL,
-            "transcription",
-            false,
-        )
-        .descriptions;
+        let descriptions =
+            transcription_options_for("en", diktafon_protocol::DEFAULT_TRANSCRIPTION_MODEL)
+                .descriptions;
         assert!(
             descriptions
                 .iter()
@@ -2867,7 +3199,7 @@ mod tests {
 
         let ModelOptions {
             ids, descriptions, ..
-        } = model_options("apple-intelligence", "polishing", true);
+        } = polishing_options_for("en", "apple-intelligence", true);
         let apple = ids
             .iter()
             .position(|id| id == "apple-intelligence")

@@ -118,6 +118,41 @@ pub fn char_for_positional_token(token: &str) -> Option<char> {
     char_for_keycode(keycode)
 }
 
+/// One keycap label per chord token: modifier symbols, title-cased keys.
+pub fn hotkey_caps(hotkey: &str) -> Vec<String> {
+    hotkey_caps_with(hotkey, char_for_positional_token)
+}
+
+fn hotkey_caps_with(hotkey: &str, resolve_key: impl Fn(&str) -> Option<char>) -> Vec<String> {
+    hotkey
+        .split('+')
+        .filter(|token| !token.is_empty())
+        .map(|token| match token.to_lowercase().as_str() {
+            "alt" | "option" => "⌥".to_string(),
+            "cmd" | "command" | "super" => "⌘".to_string(),
+            "ctrl" | "control" => "⌃".to_string(),
+            "shift" => "⇧".to_string(),
+            key => match resolve_key(key) {
+                // Positional names render as the character the user's
+                // layout prints on that key.
+                Some(c) => c.to_uppercase().to_string(),
+                None => {
+                    let stripped = key
+                        .strip_prefix("key")
+                        .or_else(|| key.strip_prefix("digit"))
+                        .filter(|rest| rest.len() == 1)
+                        .unwrap_or(key);
+                    let mut chars = stripped.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().chain(chars).collect(),
+                        None => String::new(),
+                    }
+                }
+            },
+        })
+        .collect()
+}
+
 fn keycode_for_char(wanted: char) -> Option<u16> {
     let wanted = wanted.to_lowercase().next()?;
     with_layout(|layout| {
@@ -183,4 +218,18 @@ fn translate(layout: *const c_void, keycode: u16, modifier_state: u32) -> Option
         return None;
     }
     char::from_u32(u32::from(chars[0]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_caps_formats_modifiers_and_keys() {
+        let fmt = |s| hotkey_caps_with(s, |_| None).join(" ");
+        assert_eq!(fmt("alt+space"), "⌥ Space");
+        assert_eq!(fmt("cmd+shift+d"), "⌘ ⇧ D");
+        assert_eq!(fmt("ctrl+option+KeyK"), "⌃ ⌥ K");
+        assert_eq!(fmt("super+Digit5"), "⌘ 5");
+    }
 }

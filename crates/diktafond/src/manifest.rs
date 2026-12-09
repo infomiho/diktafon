@@ -105,14 +105,18 @@ pub fn model_path(models_dir: &Path, id: &str) -> Result<PathBuf> {
 }
 
 pub fn validate_selection(selection: &diktafon_protocol::ModelSelection) -> Result<()> {
-    for (id, category) in [
-        (&selection.transcription, ModelCategory::Transcription),
-        (&selection.polishing, ModelCategory::Polishing),
-    ] {
-        let selected = model(id)?;
+    let transcription = model(&selection.transcription)?;
+    ensure!(
+        transcription.category == ModelCategory::Transcription,
+        "model {:?} belongs to the wrong category",
+        selection.transcription
+    );
+    if !selection.polishing.is_empty() {
+        let polishing = model(&selection.polishing)?;
         ensure!(
-            selected.category == category,
-            "model {id:?} belongs to the wrong category"
+            polishing.category == ModelCategory::Polishing,
+            "model {:?} belongs to the wrong category",
+            selection.polishing
         );
     }
     Ok(())
@@ -305,10 +309,10 @@ pub fn ensure_selected_models(
     progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<()> {
     validate_selection(selection)?;
-    let selected = [
-        model(&selection.transcription)?,
-        model(&selection.polishing)?,
-    ];
+    let mut selected = vec![model(&selection.transcription)?];
+    if !selection.polishing.is_empty() {
+        selected.push(model(&selection.polishing)?);
+    }
     let files: Vec<_> = selected
         .iter()
         .copied()
@@ -633,6 +637,15 @@ mod tests {
         ensure_files(&dir, &files, &["m"], &mut |_, _, _| {}).unwrap();
         assert_eq!(fs::read(dir.join("m/b.bin")).unwrap(), body);
         assert!(!dir.join("m.downloading").exists());
+    }
+
+    #[test]
+    fn empty_polishing_selection_is_valid() {
+        let selection = diktafon_protocol::ModelSelection {
+            transcription: DEFAULT_TRANSCRIPTION_MODEL.into(),
+            polishing: String::new(),
+        };
+        validate_selection(&selection).unwrap();
     }
 
     #[test]

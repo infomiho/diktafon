@@ -59,8 +59,8 @@ const ACCENT_ACTIVE: u32 = 0x79239E00;
 pub const ACCENT_TEXT: u32 = 0xBF80E000;
 /// Top stop of the app icon's squircle gradient; the bottom is SURFACE_SUNKEN.
 pub const ICON_GROUND_TOP: u32 = 0x1B1E3F00;
-const RAISED_HOVER: u32 = 0x2B2F5100;
-const RAISED_ACTIVE: u32 = 0x1D213F00;
+pub const RAISED_HOVER: u32 = 0x2B2F5100;
+pub const RAISED_ACTIVE: u32 = 0x1D213F00;
 /// Off-state switch track: the raised surface is invisible against the
 /// window ground at track size, so it gets its own clearly lighter step.
 const SWITCH_TRACK: u32 = 0x63698F00;
