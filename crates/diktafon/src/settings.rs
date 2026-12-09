@@ -26,6 +26,7 @@ use gpui_component::form::{Form, field, v_form};
 use gpui_component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_component::label::Label;
 use gpui_component::list::ListItem;
+use gpui_component::popover::Popover;
 use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
@@ -350,7 +351,6 @@ pub struct SettingsWindow {
     auto_detect: bool,
     apple_available: bool,
     expanded_lang: Option<String>,
-    add_menu_open: bool,
     syncing_selects: bool,
     single_language_select: Entity<SelectState<SearchableVec<SharedString>>>,
     /// Codes parallel to the dropdown items. Parallel indexing is only valid
@@ -825,7 +825,6 @@ impl SettingsWindow {
             auto_detect: current.auto_detect,
             apple_available,
             expanded_lang,
-            add_menu_open: false,
             syncing_selects: false,
             single_language_select,
             single_language_codes,
@@ -1018,7 +1017,6 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.add_menu_open = false;
         if self.expanded_lang.as_deref() == Some(lang.as_str()) {
             self.expanded_lang = None;
         } else {
@@ -1048,7 +1046,6 @@ impl SettingsWindow {
             true
         });
         self.expanded_lang = Some(lang.to_string());
-        self.add_menu_open = false;
         self.save(window, cx);
     }
 
@@ -1057,7 +1054,6 @@ impl SettingsWindow {
             return;
         }
         self.expanded_lang = Some(lang.to_string());
-        self.add_menu_open = false;
         self.save(window, cx);
     }
 
@@ -1066,7 +1062,6 @@ impl SettingsWindow {
             return;
         }
         self.expanded_lang = self.languages.first().map(|p| p.language.clone());
-        self.add_menu_open = false;
         self.save(window, cx);
     }
 
@@ -1214,7 +1209,6 @@ impl SettingsWindow {
                         input.set_placeholder(search_placeholder(count), window, cx);
                     });
                 }
-                view.add_menu_open = false;
                 view.section = entry;
                 cx.notify();
             }))
@@ -2162,66 +2156,66 @@ impl SettingsWindow {
                     })
             }));
 
-        let mut add_block = v_flex().gap_2().child(
-            h_flex().child(
-                Button::new("add-language-btn")
-                    .label("Add language")
-                    .outline()
-                    .h(theme::CONTROL_HEIGHT)
-                    .disabled(!can_add)
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.add_menu_open = !view.add_menu_open;
-                        cx.notify();
-                    })),
-            ),
-        );
+        let settings_entity = cx.entity().downgrade();
+        let add_button = Button::new("add-language-btn")
+            .label("Add language")
+            .outline()
+            .h(theme::CONTROL_HEIGHT)
+            .disabled(!can_add);
 
-        if self.add_menu_open && can_add {
-            add_block =
-                add_block.child(
-                    div()
-                        .id("add-language-picker")
-                        .w(px(240.))
-                        .max_h(px(220.))
-                        .overflow_y_scroll()
-                        .p(px(6.))
-                        .rounded_lg()
-                        .bg(rgba(theme::SURFACE_RAISED | 0xFF))
-                        .border_1()
-                        .border_color(rgba(theme::HAIRLINE | 0x59))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .children(remaining.into_iter().enumerate().map(
-                            |(index, (code, name))| {
-                                div()
-                                    .id(("pick-add-lang", index))
-                                    .w_full()
-                                    .h(px(32.))
-                                    .px(px(10.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .text_size(px(13.))
-                                    .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
-                                    .cursor_pointer()
-                                    .hover(|el| el.bg(rgba(theme::RAISED_HOVER | 0xFF)))
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.add_language(code, window, cx);
-                                    }))
-                                    .child(name)
-                                    .child(
-                                        div()
-                                            .font_family(theme::FONT_MONO)
-                                            .text_size(px(11.))
-                                            .text_color(rgba(theme::TEXT_FAINT | 0xFF))
-                                            .child(code.to_uppercase()),
-                                    )
-                            },
-                        )),
-                );
-        }
+        let add_block =
+            h_flex().child(if can_add {
+                Popover::new("add-language-popover")
+                    .p(px(6.))
+                    .trigger(add_button)
+                    .content(move |_, _window, cx| {
+                        let remaining = remaining.clone();
+                        let settings_entity = settings_entity.clone();
+                        div()
+                            .id("add-language-picker")
+                            .w(px(228.))
+                            .max_h(px(220.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .children(remaining.into_iter().enumerate().map(
+                                |(index, (code, name))| {
+                                    let settings_entity = settings_entity.clone();
+                                    div()
+                                        .id(("pick-add-lang", index))
+                                        .w_full()
+                                        .h(px(32.))
+                                        .px(px(10.))
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .text_size(px(13.))
+                                        .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
+                                        .cursor_pointer()
+                                        .hover(|el| el.bg(rgba(theme::RAISED_HOVER | 0xFF)))
+                                        .on_click(cx.listener(move |popover, _, window, cx| {
+                                            popover.dismiss(window, cx);
+                                            let _ = settings_entity.update(cx, |view, cx| {
+                                                view.add_language(code, window, cx);
+                                            });
+                                        }))
+                                        .child(name)
+                                        .child(
+                                            div()
+                                                .font_family(theme::FONT_MONO)
+                                                .text_size(px(11.))
+                                                .text_color(rgba(theme::TEXT_FAINT | 0xFF))
+                                                .child(code.to_uppercase()),
+                                        )
+                                },
+                            ))
+                    })
+                    .into_any_element()
+            } else {
+                add_button.into_any_element()
+            });
 
         stack.child(lang_list).child(add_block)
     }
