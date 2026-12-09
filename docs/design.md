@@ -152,6 +152,11 @@ components:
     rounded: "{rounded.lg}"
     backgroundColor: "{surface-raised}"
     item: 32px tall, 13px label, optional trailing tag, "{surface-raised-hover}" on hover
+  option-list:                 # one choice of a few, each explained (hotkey behavior)
+    container: bordered "{surface}" card with 1px "{outline}" row dividers
+    row: 16px radio, 15px medium name, 13px muted description saying what you do and what happens
+    selected: "{surface-raised}" row, "{accent}" radio
+    inline-key: 20px keycap inside the description, "{background}" ground on the selected row
   disclosure-list:
     container: bordered "{surface}" card with 1px "{outline}" row dividers
     row-header: title, optional tag, mono summary, optional small action, trailing chevron

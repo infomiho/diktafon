@@ -42,6 +42,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::Instant;
 use transport::DaemonClient;
 
 // App-level actions, dispatched from any focused diktafon window (cadence's
@@ -319,7 +320,7 @@ fn main() -> Result<()> {
         });
     }
 
-    let (event_tx, event_rx) = mpsc::channel::<GlobalHotKeyEvent>();
+    let (event_tx, event_rx) = mpsc::channel::<TimedHotkeyEvent>();
     let record_id = Arc::new(AtomicU32::new(record_key.id()));
     let hotkeys = Hotkeys {
         record: record_id.clone(),
@@ -347,7 +348,10 @@ fn main() -> Result<()> {
     let receiver = GlobalHotKeyEvent::receiver();
     thread::spawn(move || {
         while let Ok(event) = receiver.recv() {
-            let _ = event_tx.send(event);
+            let _ = event_tx.send(TimedHotkeyEvent {
+                event,
+                at: Instant::now(),
+            });
         }
     });
 
@@ -436,6 +440,12 @@ fn main() -> Result<()> {
             });
             let settings = session_settings.lock().unwrap();
             match settings.hotkey_behavior {
+                HotkeyBehavior::HoldOrPress => {
+                    println!(
+                        "Ready. Hold {} to dictate and release to paste, or press it to start and again to paste.",
+                        settings.hotkey
+                    )
+                }
                 HotkeyBehavior::Hold => {
                     println!(
                         "Ready. Hold {} to dictate, release to paste.",
@@ -471,14 +481,22 @@ struct Hotkeys {
     escape: u32,
 }
 
+/// A hotkey event stamped when it arrived. The control loop blocks while a
+/// dictation starts or finishes, so the time it gets to an event says nothing
+/// about how long the key was down.
+struct TimedHotkeyEvent {
+    event: GlobalHotKeyEvent,
+    at: Instant,
+}
+
 /// Turn hotkey events into dictations. Escape is only registered while one is
 /// in flight (see the phase observer), so it can be treated as a cancel.
 fn control_loop(
-    events: mpsc::Receiver<GlobalHotKeyEvent>,
+    events: mpsc::Receiver<TimedHotkeyEvent>,
     hotkeys: Hotkeys,
     mut dictations: session::Dictations,
 ) {
-    for event in events {
+    for TimedHotkeyEvent { event, at } in events {
         if event.id == hotkeys.escape {
             if event.state == HotKeyState::Pressed {
                 dictations.cancel();
@@ -489,8 +507,8 @@ fn control_loop(
             continue;
         }
         match event.state {
-            HotKeyState::Pressed => dictations.key_down(),
-            HotKeyState::Released => dictations.key_up(),
+            HotKeyState::Pressed => dictations.key_down(at),
+            HotKeyState::Released => dictations.key_up(at),
         }
     }
 }

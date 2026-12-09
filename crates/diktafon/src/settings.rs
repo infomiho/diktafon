@@ -5,9 +5,9 @@
 //! when the daemon restarts.
 
 use crate::config::{
-    HotkeyBehavior, LANGUAGES, LanguageProfile, NO_POLISHING_MODEL, SessionSettings, catalog,
-    format_size, language_name, model_size_description, polishing_models_for, selection_models,
-    transcription_models_for,
+    HOLD_THRESHOLD, HotkeyBehavior, LANGUAGES, LanguageProfile, NO_POLISHING_MODEL,
+    SessionSettings, catalog, format_size, language_name, model_size_description,
+    polishing_models_for, selection_models, transcription_models_for,
 };
 use crate::control_line;
 use crate::downloads::DownloadState;
@@ -252,6 +252,13 @@ const IDLE_OPTIONS: &[(u64, &str)] = &[
     (900, "After 15 minutes"),
     (3600, "After 1 hour"),
 ];
+
+/// The line under a hotkey behavior's name.
+enum BehaviorDescription {
+    Plain(String),
+    /// A verb, the hotkey's keycaps, then the rest of the sentence.
+    AroundHotkey(&'static str, &'static str),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Section {
@@ -1437,18 +1444,25 @@ impl SettingsWindow {
     /// choice explains itself (docs/mockups/settings.html).
     fn hotkey_behavior_options(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let caps = crate::keymap::hotkey_caps(&self.hotkey);
+        let both_work = format!(
+            "Both work. Under {} ms counts as a press.",
+            HOLD_THRESHOLD.as_millis()
+        );
         let options = [
             (
+                HotkeyBehavior::HoldOrPress,
+                "Hold or press",
+                BehaviorDescription::Plain(both_work),
+            ),
+            (
                 HotkeyBehavior::Hold,
-                "Hold to talk",
-                "Hold",
-                "while you speak. Release to paste.",
+                "Hold only",
+                BehaviorDescription::AroundHotkey("Hold", "while you speak. Release to paste."),
             ),
             (
                 HotkeyBehavior::Toggle,
-                "Press to toggle",
-                "Press",
-                "to start. Press again to paste.",
+                "Press only",
+                BehaviorDescription::AroundHotkey("Press", "to start. Press again to paste."),
             ),
         ];
         v_flex()
@@ -1458,8 +1472,23 @@ impl SettingsWindow {
             .bg(rgba(theme::SURFACE | 0xFF))
             .overflow_hidden()
             .children(options.into_iter().enumerate().map(
-                |(index, (behavior, name, verb, rest))| {
+                |(index, (behavior, name, description))| {
                     let selected = self.hotkey_behavior == behavior;
+                    let description_line = h_flex()
+                        .mt(px(2.))
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(5.))
+                        .line_height(px(20.))
+                        .text_size(px(13.))
+                        .text_color(cx.theme().muted_foreground);
+                    let description_line = match description {
+                        BehaviorDescription::Plain(text) => description_line.child(text),
+                        BehaviorDescription::AroundHotkey(verb, rest) => description_line
+                            .child(verb)
+                            .children(Self::mini_keycaps(caps.clone(), selected))
+                            .child(rest),
+                    };
                     h_flex()
                         .id(("hotkey-behavior", index))
                         .items_start()
@@ -1483,19 +1512,7 @@ impl SettingsWindow {
                                         .font_medium()
                                         .child(name),
                                 )
-                                .child(
-                                    h_flex()
-                                        .mt(px(2.))
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .line_height(px(20.))
-                                        .text_size(px(13.))
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(verb)
-                                        .children(Self::mini_keycaps(caps.clone(), selected))
-                                        .child(rest),
-                                ),
+                                .child(description_line),
                         )
                         .on_click(cx.listener(move |view, _, window, cx| {
                             if view.hotkey_behavior != behavior {

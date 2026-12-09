@@ -308,6 +308,121 @@ export class DkBadge extends LitElement {
 }
 customElements.define('dk-badge', DkBadge);
 
+/// A small inline keycap for naming a key inside a sentence. `symbol` nudges
+/// a glyph such as ⌥ that sits high in its box. Its ground follows
+/// `--key-ground`, which a selected `dk-option` darkens.
+export class DkKey extends LitElement {
+  static properties = { symbol: { type: Boolean, reflect: true } };
+  static styles = [
+    reset,
+    css`
+      :host { display: inline-block; vertical-align: middle; position: relative; top: -1px; }
+      .cap {
+        display: inline-flex; align-items: center; justify-content: center;
+        height: 20px; min-width: 20px; padding: 0 5px; margin: 0 1px;
+        border-radius: 4px; border: 1px solid var(--outline);
+        background: var(--key-ground, var(--surface-raised));
+        font-size: 12px; line-height: 1; font-weight: 500; color: var(--on-surface);
+      }
+      :host([symbol]) .cap { padding-bottom: 1px; }
+    `,
+  ];
+  render() {
+    return html`<span class="cap"><slot></slot></span>`;
+  }
+}
+customElements.define('dk-key', DkKey);
+
+/// One choice in a `dk-option-list`: a radio, a name, and a slotted
+/// description that says what you do and what happens.
+export class DkOption extends LitElement {
+  static properties = { label: { type: String }, selected: { type: Boolean, reflect: true } };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .row {
+        display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px;
+        cursor: pointer; transition: background-color 120ms ease;
+      }
+      .row:hover { background: color-mix(in srgb, var(--surface-raised) 60%, transparent); }
+      .row:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+      :host([selected]) .row { background: var(--surface-raised); --key-ground: var(--background); }
+      .radio {
+        width: 16px; height: 16px; border-radius: 50%; flex-shrink: 0; margin-top: 3px;
+        border: 1.5px solid var(--ring-idle); display: grid; place-items: center;
+        transition: border-color 120ms ease, background-color 120ms ease;
+      }
+      .radio::after {
+        content: ''; width: 6px; height: 6px; border-radius: 50%; background: var(--on-accent);
+        transform: scale(0.25); opacity: 0;
+        transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), opacity 120ms ease;
+      }
+      :host([selected]) .radio { border-color: var(--accent); background: var(--accent); }
+      :host([selected]) .radio::after { transform: scale(1); opacity: 1; }
+      .name { font-size: 15px; font-weight: 500; line-height: 22px; }
+      .desc { font-size: 13px; color: var(--on-surface-muted); margin-top: 2px; line-height: 20px; }
+      @media (prefers-reduced-motion: reduce) {
+        .radio, .radio::after { transition: none; }
+      }
+    `,
+  ];
+  _choose() {
+    this.dispatchEvent(new CustomEvent('dk-choose', { bubbles: true, composed: true }));
+  }
+  _chooseFromKeyboard(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    this._choose();
+  }
+  render() {
+    return html`
+      <div
+        class="row"
+        role="radio"
+        tabindex="0"
+        aria-checked=${this.selected ? 'true' : 'false'}
+        @click=${this._choose}
+        @keydown=${this._chooseFromKeyboard}
+      >
+        <div class="radio"></div>
+        <div>
+          <div class="name">${this.label}</div>
+          <div class="desc"><slot></slot></div>
+        </div>
+      </div>
+    `;
+  }
+}
+customElements.define('dk-option', DkOption);
+
+/// A grouped list of `dk-option` rows where exactly one is selected.
+export class DkOptionList extends LitElement {
+  static properties = { label: { type: String } };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .card {
+        border: 1px solid var(--outline); border-radius: 8px;
+        background: var(--surface); overflow: hidden;
+      }
+      ::slotted(dk-option:not(:first-child)) { border-top: 1px solid var(--outline); }
+    `,
+  ];
+  _select(event) {
+    for (const option of this.querySelectorAll('dk-option')) {
+      option.selected = option === event.target;
+    }
+  }
+  render() {
+    return html`<div class="card" role="radiogroup" aria-label=${this.label ?? ''} @dk-choose=${this._select}>
+      <slot></slot>
+    </div>`;
+  }
+}
+customElements.define('dk-option-list', DkOptionList);
+
 /// A determinate progress line, 2px tall. `value` is 0 to 100 and `label`
 /// names what is progressing for assistive tech.
 export class DkProgress extends LitElement {

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Diktafon Settings mock</title>
-<script type="module" src="./settings.js?v=10"></script>
+<script type="module" src="./settings.js?v=15"></script>
 <style>
   @font-face { font-family: "Chakra Petch"; src: url("../../crates/diktafon/assets/fonts/ChakraPetch-SemiBold.ttf"); font-weight: 600; }
   :root {
@@ -86,42 +86,7 @@
     font-weight: 500;
   }
 
-  /* Hotkey behavior: a grouped list of two radio rows. Each row names what
-     you do and what happens, so the choice explains itself. */
-  .options {
-    margin-top: 12px;
-    border: 1px solid var(--outline);
-    border-radius: 8px;
-    background: var(--surface);
-    overflow: hidden;
-  }
-  .option {
-    display: flex; align-items: flex-start; gap: 12px;
-    padding: 12px 14px;
-    transition: background-color 120ms ease;
-  }
-  .option + .option { border-top: 1px solid var(--outline); }
-  .option:hover { background: color-mix(in srgb, var(--surface-raised) 60%, transparent); }
-  .option.on { background: var(--surface-raised); }
-  .radio {
-    width: 16px; height: 16px; border-radius: 50%; flex-shrink: 0; margin-top: 3px;
-    border: 1.5px solid var(--ring-idle); display: grid; place-items: center;
-    transition: border-color 120ms ease, background-color 120ms ease;
-  }
-  .radio::after { content: ""; width: 6px; height: 6px; border-radius: 50%; background: var(--on-accent, #F1F2FF); transform: scale(0.25); opacity: 0; transition: transform 160ms cubic-bezier(0.23, 1, 0.32, 1), opacity 120ms ease; }
-  .option.on .radio { border-color: var(--accent); background: var(--accent); }
-  .option.on .radio::after { transform: scale(1); opacity: 1; }
-  .option .name { font-size: 15px; font-weight: 500; line-height: 22px; }
-  .option .desc { font-size: 13px; color: var(--on-surface-muted); margin-top: 2px; line-height: 20px; }
-  .option .k {
-    display: inline-flex; align-items: center; justify-content: center;
-    height: 20px; min-width: 20px; padding: 0 5px; margin: 0 1px;
-    border-radius: 4px; background: var(--surface-raised); border: 1px solid var(--outline);
-    font-size: 12px; line-height: 1; font-weight: 500; color: var(--on-surface);
-    vertical-align: middle; position: relative; top: -1px;
-  }
-  .option.on .k { background: var(--background); }
-  .option .k.sym { padding-bottom: 1px; }
+  .hotkey-behavior { margin-top: 12px; }
 
   /* Permissions: one grouped list. The dot leads the name, the state opens
      the description, and the action is the only thing on the right. */
@@ -206,22 +171,17 @@
       <dk-control-row label="Hotkey" help="Click the keys to record a new hotkey.">
         <div class="keycaps"><span class="key">⌥</span><span class="key">Space</span></div>
       </dk-control-row>
-      <div class="options" role="radiogroup" aria-label="Hotkey behavior">
-        <div class="option on" role="radio" aria-checked="true">
-          <div class="radio"></div>
-          <div>
-            <div class="name">Hold to talk</div>
-            <div class="desc">Hold <span class="k sym">⌥</span><span class="k">Space</span> while you speak. Release to paste.</div>
-          </div>
-        </div>
-        <div class="option" role="radio" aria-checked="false">
-          <div class="radio"></div>
-          <div>
-            <div class="name">Press to toggle</div>
-            <div class="desc">Press <span class="k sym">⌥</span><span class="k">Space</span> to start. Press again to paste.</div>
-          </div>
-        </div>
-      </div>
+      <dk-option-list class="hotkey-behavior" label="Hotkey behavior">
+        <dk-option label="Hold or press" selected>
+          Both work. Under 300 ms counts as a press.
+        </dk-option>
+        <dk-option label="Hold only">
+          Hold <dk-key symbol>⌥</dk-key><dk-key>Space</dk-key> while you speak. Release to paste.
+        </dk-option>
+        <dk-option label="Press only">
+          Press <dk-key symbol>⌥</dk-key><dk-key>Space</dk-key> to start. Press again to paste.
+        </dk-option>
+      </dk-option-list>
     </div>
     <dk-control-row label="Microphone" help="Follows System Settings unless you pick one.">
       <dk-select compact value="System default"></dk-select>

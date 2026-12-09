@@ -5,7 +5,7 @@
 //! decided here, so the lifecycle can be read in one place.
 
 use crate::capture::{AutoLanguageGate, ChunkRouter, Recorder, Session};
-use crate::config::{HotkeyBehavior, SessionSettings, language_name};
+use crate::config::{HOLD_THRESHOLD, HotkeyBehavior, SessionSettings, language_name};
 use crate::dictation::PhaseEvent;
 use crate::downloads::{DownloadState, ModelDownloads};
 use crate::permissions;
@@ -95,6 +95,12 @@ struct Live {
     /// The behavior the session started under; a mode switch in Settings
     /// mid-dictation must not strand a held key or swallow a press.
     behavior: HotkeyBehavior,
+    /// When the hotkey went down, as the event arrived; `pressed_at` is
+    /// later whenever the loop was busy.
+    key_down_at: Instant,
+    /// A hold-or-press key came back up as a press: the dictation now runs
+    /// until the next press.
+    latched: bool,
     /// Playback muted for this dictation; dropping it restores. Taking it
     /// early in an end path lets the session's own cues play unmuted.
     muted: Option<muting::Muted>,
@@ -104,6 +110,12 @@ struct Live {
     /// Set when auto-detect heard a language whose models are not on disk:
     /// the reason to show, for a session the daemon was never told about.
     rejection: Arc<Mutex<Option<String>>>,
+}
+
+impl Live {
+    fn ends_on_next_press(&self) -> bool {
+        self.latched || self.behavior == HotkeyBehavior::Toggle
+    }
 }
 
 pub struct Dictations {
@@ -121,6 +133,24 @@ pub struct Dictations {
     /// Lazily initialized Silero 95 classifier, only loaded in Auto mode.
     slid: Arc<Mutex<Option<LanguageIdentifier>>>,
     live: Option<Live>,
+}
+
+/// What the hotkey coming up does to the dictation in flight.
+#[derive(Debug, PartialEq, Eq)]
+enum KeyUp {
+    Finish,
+    /// Keep recording until the next press.
+    Latch,
+    Ignore,
+}
+
+fn key_up_action(behavior: HotkeyBehavior, held: Duration) -> KeyUp {
+    match behavior {
+        HotkeyBehavior::Hold => KeyUp::Finish,
+        HotkeyBehavior::Toggle => KeyUp::Ignore,
+        HotkeyBehavior::HoldOrPress if held < HOLD_THRESHOLD => KeyUp::Latch,
+        HotkeyBehavior::HoldOrPress => KeyUp::Finish,
+    }
 }
 
 impl Dictations {
@@ -156,26 +186,33 @@ impl Dictations {
         }
     }
 
-    /// The hotkey went down. Hold mode starts a dictation; toggle mode
-    /// starts one, or stops and pastes the one in flight.
-    pub fn key_down(&mut self) {
-        let behavior = self.settings.lock().unwrap().hotkey_behavior;
-        match (behavior, self.live.is_some()) {
-            (HotkeyBehavior::Toggle, true) => self.release(),
-            (_, true) => {}
-            (_, false) => self.press(behavior),
+    /// The hotkey went down. It starts a dictation, or stops and pastes one
+    /// that is waiting for its next press.
+    pub fn key_down(&mut self, at: Instant) {
+        match &self.live {
+            Some(live) if live.ends_on_next_press() => self.release(),
+            Some(_) => {}
+            None => {
+                let behavior = self.settings.lock().unwrap().hotkey_behavior;
+                self.press(behavior, at);
+            }
         }
     }
 
-    /// The hotkey came up. Only a session started in hold mode ends here;
-    /// toggle mode waits for the next press.
-    pub fn key_up(&mut self) {
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.behavior == HotkeyBehavior::Hold)
-        {
-            self.release();
+    /// The hotkey came up. A held dictation ends here; a toggled or latched
+    /// one waits for the next press.
+    pub fn key_up(&mut self, at: Instant) {
+        let Some(live) = self.live.as_mut() else {
+            return;
+        };
+        if live.latched {
+            return;
+        }
+        let held = at.saturating_duration_since(live.key_down_at);
+        match key_up_action(live.behavior, held) {
+            KeyUp::Finish => self.release(),
+            KeyUp::Latch => live.latched = true,
+            KeyUp::Ignore => {}
         }
     }
 
@@ -183,7 +220,7 @@ impl Dictations {
     /// already in flight, so a repeated key-down cannot open a second one.
     /// Refused while a rerun owns the daemon: recording into a session the
     /// daemon never started would silently eat speech.
-    fn press(&mut self, behavior: HotkeyBehavior) {
+    fn press(&mut self, behavior: HotkeyBehavior, key_down_at: Instant) {
         if self.live.is_some() {
             return;
         }
@@ -330,6 +367,8 @@ impl Dictations {
             pressed_at,
             mic_ready_ms: pressed_at.elapsed().as_millis() as u64,
             behavior,
+            key_down_at,
+            latched: false,
             muted,
             recording,
             rejection,
@@ -591,6 +630,22 @@ mod tests {
                 assert!(message.chars().count() <= 28, "{message}");
             }
         }
+    }
+
+    #[test]
+    fn a_key_up_ends_a_hold_and_latches_a_press() {
+        let press = HOLD_THRESHOLD - Duration::from_millis(1);
+        let hold = HOLD_THRESHOLD;
+        assert_eq!(
+            key_up_action(HotkeyBehavior::HoldOrPress, press),
+            KeyUp::Latch
+        );
+        assert_eq!(
+            key_up_action(HotkeyBehavior::HoldOrPress, hold),
+            KeyUp::Finish
+        );
+        assert_eq!(key_up_action(HotkeyBehavior::Hold, press), KeyUp::Finish);
+        assert_eq!(key_up_action(HotkeyBehavior::Toggle, hold), KeyUp::Ignore);
     }
 
     #[test]

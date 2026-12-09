@@ -211,12 +211,20 @@ pub fn parse_hotkey(s: &str) -> Option<HotKey> {
     Some(hotkey)
 }
 
+/// In hold-or-press mode, a key that comes back up sooner than this was a
+/// press rather than a hold.
+pub const HOLD_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// How the hotkey starts and stops a dictation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HotkeyBehavior {
-    /// Hold the chord while speaking; releasing it pastes.
+    /// Both: a hold pastes on release, and a press shorter than
+    /// [`HOLD_THRESHOLD`] keeps recording until the next press.
     #[default]
+    #[serde(rename = "hold_or_press")]
+    HoldOrPress,
+    /// Hold the chord while speaking; releasing it pastes.
     Hold,
     /// Press once to start, press again to paste; releases are ignored.
     Toggle,
@@ -280,7 +288,7 @@ impl Default for SessionSettings {
             mute_while_recording: false,
             retain_recordings: true,
             hotkey: "alt+space".into(),
-            hotkey_behavior: HotkeyBehavior::Hold,
+            hotkey_behavior: HotkeyBehavior::HoldOrPress,
             input_device: String::new(),
             transcription_model: DEFAULT_TRANSCRIPTION_MODEL.into(),
             polishing_model: DEFAULT_POLISHING_MODEL.into(),
@@ -428,9 +436,9 @@ impl SessionSettings {
     /// string that does not parse is reset in place so every surface (keycaps,
     /// startup line) shows the chord that is actually registered.
     pub fn read() -> Self {
-        let mut settings: Self = std::fs::read_to_string(settings_path())
+        let mut settings = std::fs::read_to_string(settings_path())
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| Self::parse(&raw))
             .unwrap_or_default();
         if parse_hotkey(&settings.hotkey).is_none() {
             settings.hotkey = Self::default().hotkey;
@@ -439,6 +447,19 @@ impl SessionSettings {
             settings.apple_prompt = DEFAULT_APPLE_PROMPT.into();
         }
         settings
+    }
+
+    /// A config written before hold-or-press existed keeps the hold behavior
+    /// it was running with; only an install without a config gets the new
+    /// default.
+    fn parse(raw: &str) -> Option<Self> {
+        let stored: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let predates_hotkey_behavior = stored.get("hotkey_behavior").is_none();
+        let mut settings: Self = serde_json::from_value(stored).ok()?;
+        if predates_hotkey_behavior {
+            settings.hotkey_behavior = HotkeyBehavior::Hold;
+        }
+        Some(settings)
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
@@ -821,7 +842,7 @@ mod tests {
 
     #[test]
     fn legacy_german_config_clears_unsupported_polisher() {
-        let mut settings: SessionSettings = serde_json::from_str(
+        let mut settings = SessionSettings::parse(
             r#"{"language":"de","control_line":"custom","idle_unload_secs":60,"sound_cues":false,"hotkey":"alt+d"}"#,
         )
         .unwrap();
@@ -989,6 +1010,23 @@ mod tests {
         assert_eq!(settings.hotkey_behavior, HotkeyBehavior::Toggle);
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains(r#""hotkey_behavior":"toggle""#));
+    }
+
+    #[test]
+    fn hold_or_press_is_the_default_only_without_an_existing_config() {
+        assert_eq!(
+            SessionSettings::default().hotkey_behavior,
+            HotkeyBehavior::HoldOrPress
+        );
+        let older_config = SessionSettings::parse(r#"{"hotkey":"alt+space"}"#).unwrap();
+        assert_eq!(older_config.hotkey_behavior, HotkeyBehavior::Hold);
+        let chosen = SessionSettings::parse(r#"{"hotkey_behavior":"hold_or_press"}"#).unwrap();
+        assert_eq!(chosen.hotkey_behavior, HotkeyBehavior::HoldOrPress);
+        assert!(
+            serde_json::to_string(&chosen)
+                .unwrap()
+                .contains(r#""hotkey_behavior":"hold_or_press""#)
+        );
     }
 
     #[test]
