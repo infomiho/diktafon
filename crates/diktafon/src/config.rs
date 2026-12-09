@@ -62,12 +62,15 @@ pub fn model_size_description(model: &CatalogModel) -> String {
     if model.files.is_empty() {
         return "Built into macOS. No download.".to_string();
     }
-    let size: u64 = model.files.iter().map(|file| file.size).sum();
-    let gb = size as f64 / 1_000_000_000.0;
+    format!("Size: {}", format_size(model.size_bytes()))
+}
+
+pub fn format_size(bytes: u64) -> String {
+    let gb = bytes as f64 / 1_000_000_000.0;
     if gb >= 1.0 {
-        format!("Size: {gb:.2} GB")
+        format!("{gb:.2} GB")
     } else {
-        format!("Size: {} MB", (gb * 1_000.0).round() as u64)
+        format!("{} MB", (gb * 1_000.0).round() as u64)
     }
 }
 
@@ -113,6 +116,19 @@ impl LanguageProfile {
 
     pub fn polishing_enabled(&self) -> bool {
         !self.polishing_model.is_empty() && self.polishing_model != "none"
+    }
+
+    /// The models this profile needs on disk before it can dictate.
+    pub fn selection(&self) -> ModelSelection {
+        let polishing = if self.polishing_enabled() {
+            self.polishing_model.clone()
+        } else {
+            NO_POLISHING_MODEL.into()
+        };
+        ModelSelection {
+            transcription: self.transcription_model.clone(),
+            polishing,
+        }
     }
 
     pub fn summary_line(&self, apple_available: bool) -> String {
@@ -293,7 +309,21 @@ pub struct CatalogModel {
 
 #[derive(serde::Deserialize)]
 pub struct CatalogFile {
+    /// Path relative to the models dir.
+    pub path: String,
     pub size: u64,
+}
+
+impl CatalogModel {
+    pub fn size_bytes(&self) -> u64 {
+        self.files.iter().map(|file| file.size).sum()
+    }
+
+    pub fn is_downloaded(&self, models_dir: &std::path::Path) -> bool {
+        self.files
+            .iter()
+            .all(|file| models_dir.join(&file.path).exists())
+    }
 }
 
 static CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
@@ -303,6 +333,23 @@ static CATALOG: LazyLock<ModelCatalog> = LazyLock::new(|| {
 
 pub fn catalog() -> &'static ModelCatalog {
     &CATALOG
+}
+
+/// The catalog models a selection names, transcription first. An empty or
+/// unknown id contributes nothing.
+pub fn selection_models(selection: &ModelSelection) -> Vec<&'static CatalogModel> {
+    [&selection.transcription, &selection.polishing]
+        .into_iter()
+        .filter_map(|id| catalog().models.iter().find(|model| &model.id == id))
+        .collect()
+}
+
+/// Whether every file of the selection is in `models_dir`, so a daemon
+/// asked for it can load without fetching anything.
+pub fn selection_downloaded(models_dir: &std::path::Path, selection: &ModelSelection) -> bool {
+    selection_models(selection)
+        .iter()
+        .all(|model| model.is_downloaded(models_dir))
 }
 
 /// Catalog transcription models that support `lang`.
@@ -665,6 +712,30 @@ impl SessionSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selection_is_downloaded_once_every_file_is_on_disk() {
+        let models_dir = std::env::temp_dir().join(format!("dkt-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&models_dir);
+        let selection = LanguageProfile::default_for("en").selection();
+        assert_eq!(selection, ModelSelection::default());
+        assert!(!selection_downloaded(&models_dir, &selection));
+
+        for file in selection_models(&selection).iter().flat_map(|m| &m.files) {
+            let path = models_dir.join(&file.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        assert!(selection_downloaded(&models_dir, &selection));
+        std::fs::remove_dir_all(&models_dir).unwrap();
+    }
+
+    #[test]
+    fn a_profile_without_polishing_selects_only_its_transcription_model() {
+        let selection = LanguageProfile::default_for("de").selection();
+        assert_eq!(selection.polishing, NO_POLISHING_MODEL);
+        assert_eq!(selection_models(&selection).len(), 1);
+    }
 
     #[test]
     fn smart_defaults_pick_expected_models_for_en_hr_and_de() {

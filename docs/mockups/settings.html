@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Diktafon Settings mock</title>
-<script type="module" src="./settings.js?v=5"></script>
+<script type="module" src="./settings.js?v=10"></script>
 <style>
   @font-face { font-family: "Chakra Petch"; src: url("../../crates/diktafon/assets/fonts/ChakraPetch-SemiBold.ttf"); font-weight: 600; }
   :root {
@@ -274,54 +274,27 @@
   </div>
 
   <!-- Models -->
-  <dk-caption><b>1.</b> English: S1-mini polishes, so its prompt controls show.</dk-caption>
+  <dk-caption><b>1.</b> Live: Croatian was just added, so its models download right away. Add German to see it wait its turn.</dk-caption>
   <dk-settings-window section="models">
-    <div class="group-card">
-      <div class="card-head">Transcription</div>
-      <dk-field label="Transcription model" help="Size: 770 MB">
-        <dk-select value="Canary 1B Flash"></dk-select>
-      </dk-field>
-      <dk-field label="Language" help="Choose the language you speak.">
-        <dk-select value="English (en)"></dk-select>
-      </dk-field>
-    </div>
-    <div class="group-card">
-      <div class="card-head">Polishing</div>
-      <dk-field label="Polishing model" help="Size: 484 MB">
-        <dk-select value="S1-mini by Superwhisper"></dk-select>
-      </dk-field>
-      <dk-field label="Tone">
-        <dk-segmented options="Casual, Semi-casual, Semi-formal, Formal" selected="1"></dk-segmented>
-      </dk-field>
-      <div class="field-pair">
-        <dk-field label="Shape">
-          <dk-segmented options="Prose, Lists" selected="0"></dk-segmented>
-        </dk-field>
-        <dk-field label="Written for">
-          <dk-segmented options="General, Email" selected="0"></dk-segmented>
-        </dk-field>
-      </div>
-    </div>
+    <dk-languages scenario="added"></dk-languages>
   </dk-settings-window>
 
-  <dk-caption><b>2.</b> Croatian: S1-mini does not polish it, so the notice replaces the size line and the prompt controls hide.</dk-caption>
+  <dk-caption><b>2.</b> Frozen: one language downloads at a time, the next one waits. The collapsed row carries the whole state.</dk-caption>
   <dk-settings-window section="models">
-    <div class="group-card">
-      <div class="card-head">Transcription</div>
-      <dk-field label="Transcription model" help="Size: 837 MB">
-        <dk-select value="Canary 1B v2"></dk-select>
-      </dk-field>
-      <dk-field label="Language" help="Choose the language you speak.">
-        <dk-select value="Croatian (hr)"></dk-select>
-      </dk-field>
-    </div>
-    <div class="group-card">
-      <div class="card-head">Polishing</div>
-      <dk-field label="Polishing model" warning help="Does not polish Croatian. Dictation is pasted as transcribed.">
-        <dk-select value="S1-mini by Superwhisper"></dk-select>
-      </dk-field>
-    </div>
+    <dk-languages scenario="queue" frozen collapsed></dk-languages>
   </dk-settings-window>
+
+  <dk-caption><b>3.</b> Frozen: the download failed. What was fetched is kept, Retry resumes it.</dk-caption>
+  <dk-settings-window section="models">
+    <dk-languages scenario="failed" frozen collapsed></dk-languages>
+  </dk-settings-window>
+
+  <dk-caption><b>4.</b> Pill text when a dictation is detected as a language that is not ready. Nothing is pasted.</dk-caption>
+  <div class="specimen">
+    <div class="row"><span class="name">Still downloading</span><span>Croatian downloading 42%</span></div>
+    <div class="row"><span class="name">Waiting its turn</span><span>Croatian download queued</span></div>
+    <div class="row"><span class="name">Download failed</span><span>Croatian download failed</span></div>
+  </div>
 
   <!-- Advanced -->
   <dk-settings-window section="advanced">

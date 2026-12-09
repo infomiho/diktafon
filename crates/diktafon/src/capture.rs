@@ -55,7 +55,9 @@ impl ChunkRouter {
     }
 }
 
-type LockCallback = Box<dyn FnOnce(&[f32]) -> SessionConfig + Send>;
+/// Decides the session once the language is known. `None` rejects it: the
+/// language cannot be dictated right now, so nothing is sent to the daemon.
+type LockCallback = Box<dyn FnOnce(&[f32]) -> Option<SessionConfig> + Send>;
 
 /// Buffers daemon start and any early chunks in Auto mode until enough speech
 /// has arrived to run language identification once, or until the session ends.
@@ -65,12 +67,15 @@ pub struct AutoLanguageGate {
     raw_fallback: Vec<f32>,
     pending_chunks: Vec<Vec<f32>>,
     on_lock: Option<LockCallback>,
+    /// The lock callback turned the session down. The daemon never heard of
+    /// it, so there is nothing to flush or cancel.
+    rejected: bool,
 }
 
 impl AutoLanguageGate {
     pub fn new(
         chunk_tx: mpsc::Sender<Msg>,
-        on_lock: impl FnOnce(&[f32]) -> SessionConfig + Send + 'static,
+        on_lock: impl FnOnce(&[f32]) -> Option<SessionConfig> + Send + 'static,
     ) -> Self {
         Self {
             chunk_tx,
@@ -78,6 +83,7 @@ impl AutoLanguageGate {
             raw_fallback: Vec::new(),
             pending_chunks: Vec::new(),
             on_lock: Some(Box::new(on_lock)),
+            rejected: false,
         }
     }
 
@@ -103,6 +109,9 @@ impl AutoLanguageGate {
     }
 
     pub fn push_chunk(&mut self, piece: Vec<f32>) {
+        if self.rejected {
+            return;
+        }
         if self.is_locked() {
             let _ = self.chunk_tx.send(Msg::Chunk(piece));
         } else {
@@ -112,11 +121,13 @@ impl AutoLanguageGate {
 
     pub fn finish(&mut self) {
         self.lock_now();
-        let _ = self.chunk_tx.send(Msg::Flush);
+        if !self.rejected {
+            let _ = self.chunk_tx.send(Msg::Flush);
+        }
     }
 
     pub fn cancel(&mut self) {
-        if self.is_locked() {
+        if self.is_locked() && !self.rejected {
             let _ = self.chunk_tx.send(Msg::Cancel);
         }
     }
@@ -133,6 +144,11 @@ impl AutoLanguageGate {
         let config = on_lock(audio);
         self.speech_audio = Vec::new();
         self.raw_fallback = Vec::new();
+        let Some(config) = config else {
+            self.rejected = true;
+            self.pending_chunks = Vec::new();
+            return;
+        };
         let _ = self.chunk_tx.send(Msg::Start(config));
         for piece in self.pending_chunks.drain(..) {
             let _ = self.chunk_tx.send(Msg::Chunk(piece));
@@ -1221,10 +1237,10 @@ mod silero_tests {
         let mut gate = AutoLanguageGate::new(tx, move |audio| {
             count_ref.fetch_add(1, Ordering::Relaxed);
             assert!(audio.len() >= MID_SPEECH_TRIGGER_SAMPLES);
-            SessionConfig {
+            Some(SessionConfig {
                 language: "hr".into(),
                 ..SessionConfig::default()
-            }
+            })
         });
 
         let frame = vec![0.1f32; 480];
@@ -1267,10 +1283,10 @@ mod silero_tests {
         let (tx, rx) = mpsc::channel();
         let mut gate = AutoLanguageGate::new(tx, |audio| {
             assert_eq!(audio.len(), 480 * 10);
-            SessionConfig {
+            Some(SessionConfig {
                 language: "en".into(),
                 ..SessionConfig::default()
-            }
+            })
         });
 
         let frame = vec![0.1f32; 480];
@@ -1297,7 +1313,7 @@ mod silero_tests {
         assert!(rx1.try_recv().is_err());
 
         let (tx2, rx2) = mpsc::channel();
-        let mut gate2 = AutoLanguageGate::new(tx2, |_| SessionConfig::default());
+        let mut gate2 = AutoLanguageGate::new(tx2, |_| Some(SessionConfig::default()));
         let frame = vec![0.1f32; 480];
         for _ in 0..MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
             gate2.on_frame(&frame, true);
@@ -1307,5 +1323,17 @@ mod silero_tests {
         assert_eq!(msgs.len(), 2);
         assert!(matches!(&msgs[0], Msg::Start(_)));
         assert!(matches!(&msgs[1], Msg::Cancel));
+    }
+
+    #[test]
+    fn auto_gate_sends_nothing_for_a_rejected_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut gate = AutoLanguageGate::new(tx, |_| None);
+        gate.on_frame(&vec![0.1f32; 480], true);
+        gate.push_chunk(vec![0.5f32; 800]);
+        gate.finish();
+        gate.push_chunk(vec![0.5f32; 800]);
+        gate.cancel();
+        assert!(rx.try_recv().is_err());
     }
 }

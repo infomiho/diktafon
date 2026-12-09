@@ -130,10 +130,38 @@ components:
     borderColor: "{outline} @ 13%"
     separation: spacing and surface steps only, no divider lines
     language-section: hidden with 1 language, shown above footer actions with 2+ languages, scrollable past 180px
-  models-language-list:
+  button-small:                # an action inside a list row (Retry)
+    height: 28px
+    fontSize: 13px
+  progress:                    # determinate line on a row's bottom edge
+    height: 2px
+    trackColor: "{surface-raised}"
+    fillColor: "{accent-text}"
+  tag:                         # short technical value, such as a language code
+    font: mono 11px
+    backgroundColor: "{surface-raised}"   # "{surface}" when it sits on a raised surface
+    borderColor: "{outline} @ 13%"
+    rounded: "{rounded.sm}"
+  notice:                      # quiet boxed note standing where a control would be
+    backgroundColor: "{background}"
+    borderColor: "{outline} @ 13%"
+    rounded: "{rounded.md}"
+  menu:                        # popover list of choices (Add language)
+    width: 228px
+    padding: 6px
+    rounded: "{rounded.lg}"
+    backgroundColor: "{surface-raised}"
+    item: 32px tall, 13px label, optional trailing tag, "{surface-raised-hover}" on hover
+  disclosure-list:
     container: bordered "{surface}" card with 1px "{outline}" row dividers
-    row-header: language name, mono code badge, mono model summary, trailing chevron
-    expanded-body: "{background} @ 48%" with transcription and polishing sub-blocks, one expanded at a time
+    row-header: title, optional tag, mono summary, optional small action, trailing chevron
+    expanded-body: "{background} @ 48%" holding subsections, one row expanded at a time
+    subsection: uppercase 12px eyebrow over its fields, ruled off from the one above
+  models-language-list:        # a disclosure-list with one row per language
+    summary: model names when ready, else the download state
+    downloading: "Downloading 41% · 594 MB of 1.41 GB" plus a progress line
+    waiting: "Waiting to download · 1.41 GB"  # one language downloads at a time
+    failed: warning-colored summary and a small Retry action
 ---
 
 # Signal

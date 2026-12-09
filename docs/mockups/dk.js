@@ -251,9 +251,13 @@ export class DkSegmented extends LitElement {
 }
 customElements.define('dk-segmented', DkSegmented);
 
-/// A button. `primary` fills it with the accent.
+/// A button. `primary` fills it with the accent, `small` fits it inside a
+/// list row.
 export class DkButton extends LitElement {
-  static properties = { primary: { type: Boolean, reflect: true } };
+  static properties = {
+    primary: { type: Boolean, reflect: true },
+    small: { type: Boolean, reflect: true },
+  };
   static styles = [
     reset,
     css`
@@ -265,6 +269,7 @@ export class DkButton extends LitElement {
       }
       button:hover { background: var(--raised-hover); border-color: var(--outline-hover); }
       button:active { transform: scale(0.97); }
+      :host([small]) button { height: 28px; padding: 0 12px; font-size: 13px; }
       :host([primary]) button { background: var(--accent); border-color: transparent; color: var(--on-accent); }
       :host([primary]) button:hover { background: var(--accent-hover); border-color: transparent; }
       :host([primary]) button:active { background: var(--accent-active); border-color: transparent; }
@@ -302,6 +307,232 @@ export class DkBadge extends LitElement {
   }
 }
 customElements.define('dk-badge', DkBadge);
+
+/// A determinate progress line, 2px tall. `value` is 0 to 100 and `label`
+/// names what is progressing for assistive tech.
+export class DkProgress extends LitElement {
+  static properties = { value: { type: Number }, label: { type: String } };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .track { height: 2px; background: var(--surface-raised); }
+      .fill { height: 100%; background: var(--accent-text); transition: width 200ms linear; }
+      @media (prefers-reduced-motion: reduce) {
+        .fill { transition: none; }
+      }
+    `,
+  ];
+  render() {
+    const value = Math.max(0, Math.min(100, this.value ?? 0));
+    return html`<div
+      class="track"
+      role="progressbar"
+      aria-label=${this.label ?? ''}
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow=${Math.floor(value)}
+    ><div class="fill" style="width: ${value}%"></div></div>`;
+  }
+}
+customElements.define('dk-progress', DkProgress);
+
+/// A mono tag for a short technical value, such as a language code. `sunken`
+/// is for a tag that sits on a raised surface.
+export class DkTag extends LitElement {
+  static properties = { sunken: { type: Boolean, reflect: true } };
+  static styles = [
+    reset,
+    css`
+      :host { display: inline-block; }
+      .tag {
+        display: block; padding: 1px 6px; border-radius: 4px;
+        font-family: var(--font-mono); font-size: 11px; font-weight: 400; line-height: 1.5;
+        color: var(--on-surface-muted); background: var(--surface-raised);
+        border: 1px solid var(--outline);
+      }
+      :host([sunken]) .tag { background: var(--surface); }
+    `,
+  ];
+  render() {
+    return html`<span class="tag"><slot></slot></span>`;
+  }
+}
+customElements.define('dk-tag', DkTag);
+
+/// A quiet boxed note that stands where a control would be.
+export class DkNotice extends LitElement {
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .box {
+        padding: 12px 14px; border-radius: 6px; background: var(--background);
+        border: 1px solid var(--outline); font-size: 13px; color: var(--on-surface-muted);
+      }
+    `,
+  ];
+  render() {
+    return html`<div class="box"><slot></slot></div>`;
+  }
+}
+customElements.define('dk-notice', DkNotice);
+
+/// A titled block inside a card or disclosure body: an eyebrow, then the
+/// slotted fields. `divided` rules it off from the block above.
+export class DkSubsection extends LitElement {
+  static properties = { label: { type: String }, divided: { type: Boolean, reflect: true } };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .wrap { display: flex; flex-direction: column; gap: 12px; }
+      :host([divided]) .wrap { padding-top: 14px; border-top: 1px solid var(--outline); }
+      .eyebrow {
+        font-size: 12px; font-weight: 600; letter-spacing: 0.08em;
+        text-transform: uppercase; color: var(--on-surface-muted);
+      }
+    `,
+  ];
+  render() {
+    return html`<div class="wrap"><div class="eyebrow">${this.label}</div><slot></slot></div>`;
+  }
+}
+customElements.define('dk-subsection', DkSubsection);
+
+/// A popover menu: a raised panel of `dk-menu-item`s. The page positions it.
+export class DkMenu extends LitElement {
+  static properties = { label: { type: String } };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; width: 228px; }
+      .panel {
+        padding: 6px; border-radius: 8px; background: var(--surface-raised);
+        border: 1px solid var(--outline); display: flex; flex-direction: column; gap: 2px;
+      }
+    `,
+  ];
+  render() {
+    return html`<div class="panel" role="menu" aria-label=${this.label ?? ''}><slot></slot></div>`;
+  }
+}
+customElements.define('dk-menu', DkMenu);
+
+/// One choice in a `dk-menu`: the label, plus an optional `trailing` slot.
+export class DkMenuItem extends LitElement {
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      button {
+        width: 100%; height: 32px; padding: 0 10px; border: none; border-radius: 4px;
+        background: none; display: flex; align-items: center; justify-content: space-between;
+        font: inherit; font-size: 13px; color: var(--on-surface); cursor: pointer;
+      }
+      button:hover { background: var(--raised-hover); }
+      button:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+    `,
+  ];
+  render() {
+    return html`<button role="menuitem"><slot></slot><slot name="trailing"></slot></button>`;
+  }
+}
+customElements.define('dk-menu-item', DkMenuItem);
+
+/// The bordered card that holds `dk-disclosure` rows.
+export class DkDisclosureList extends LitElement {
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .card {
+        border: 1px solid var(--outline); border-radius: 8px;
+        background: var(--surface); overflow: hidden;
+      }
+      ::slotted(dk-disclosure:not(:first-child)) { border-top: 1px solid var(--outline); }
+    `,
+  ];
+  render() {
+    return html`<div class="card"><slot></slot></div>`;
+  }
+}
+customElements.define('dk-disclosure-list', DkDisclosureList);
+
+/// An expandable list row: a title with an optional `tag` slot, a mono
+/// summary line, an optional `action` slot, and a chevron. The default slot
+/// is the body, shown while `open`. `tone="warning"` tints the summary, and
+/// a `progress` value draws a `dk-progress` along the row's bottom edge.
+/// Clicking the row fires `dk-toggle`; the owner decides what opens.
+export class DkDisclosure extends LitElement {
+  static properties = {
+    label: { type: String },
+    summary: { type: String },
+    tone: { type: String, reflect: true },
+    progress: { type: Number },
+    open: { type: Boolean, reflect: true },
+  };
+  static styles = [
+    reset,
+    css`
+      :host { display: block; }
+      .head {
+        position: relative; width: 100%; display: flex; align-items: center; gap: 12px;
+        padding: 14px 16px; cursor: pointer; transition: background-color 120ms ease;
+      }
+      .head:hover { background: var(--surface-raised); }
+      .head:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: -2px; }
+      .text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+      .title { display: flex; align-items: center; gap: 8px; font-size: 15px; font-weight: 500; }
+      .summary {
+        font-family: var(--font-mono); font-size: 12px; color: var(--on-surface-muted);
+        white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+        font-variant-numeric: tabular-nums;
+      }
+      :host([tone='warning']) .summary { color: var(--warning); }
+      .chevron { width: 14px; text-align: center; font-size: 14px; color: var(--faint); }
+      dk-progress { position: absolute; left: 0; right: 0; bottom: 0; }
+      .body {
+        padding: 16px; display: flex; flex-direction: column; gap: 16px;
+        border-top: 1px solid var(--outline);
+        background: color-mix(in srgb, var(--background) 48%, transparent);
+      }
+    `,
+  ];
+  _toggle() {
+    this.dispatchEvent(new CustomEvent('dk-toggle', { bubbles: true, composed: true }));
+  }
+  _toggleFromKeyboard(event) {
+    if (event.key !== 'Enter' && event.key !== ' ') return;
+    event.preventDefault();
+    this._toggle();
+  }
+  render() {
+    const hasProgress = this.progress !== undefined && this.progress !== null;
+    return html`
+      <div
+        class="head"
+        role="button"
+        tabindex="0"
+        aria-expanded=${this.open ? 'true' : 'false'}
+        @click=${this._toggle}
+        @keydown=${this._toggleFromKeyboard}
+      >
+        <div class="text">
+          <div class="title">${this.label}<slot name="tag"></slot></div>
+          <div class="summary">${this.summary}</div>
+        </div>
+        <slot name="action" @click=${(event) => event.stopPropagation()}></slot>
+        <span class="chevron" aria-hidden="true">${this.open ? '⌄' : '›'}</span>
+        ${hasProgress
+          ? html`<dk-progress value=${this.progress} label="Downloading ${this.label}"></dk-progress>`
+          : ''}
+      </div>
+      ${this.open ? html`<div class="body"><slot></slot></div>` : ''}
+    `;
+  }
+}
+customElements.define('dk-disclosure', DkDisclosure);
 
 /// A sidebar navigation item: glyph, label, active highlight.
 export class DkNavItem extends LitElement {

@@ -6,6 +6,7 @@ mod config;
 mod control_line;
 mod daemon_process;
 mod dictation;
+mod downloads;
 mod icons;
 mod keymap;
 mod mark;
@@ -33,6 +34,7 @@ use capture::Recorder;
 use config::HotkeyBehavior;
 use dictation::{Dictation, PhaseEvent};
 use diktafon_protocol::{Msg, socket_path};
+use futures::StreamExt;
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use gpui::{AppContext, Entity, Global};
@@ -143,11 +145,16 @@ impl HotkeyRebind {
 /// window (for example, switching active language from the menu bar popover).
 pub(crate) struct SettingsSignal;
 
+/// Emits a change notification whenever a model download moves: queued,
+/// progressed, finished or failed.
+pub(crate) struct DownloadsSignal;
+
 /// App-scoped gpui state; windows reach shared services through it.
 struct AppServices {
     dictation: Entity<Dictation>,
     hotkey: HotkeyRebind,
-    models: transport::ModelSelectionControl,
+    downloads: downloads::ModelDownloads,
+    downloads_signal: Entity<DownloadsSignal>,
     settings_signal: Entity<SettingsSignal>,
 }
 
@@ -161,6 +168,23 @@ fn apple_intelligence_available() -> bool {
         .arg("--apple-availability")
         .output()
         .is_ok_and(|output| output.status.success() && output.stdout == b"Available\n")
+}
+
+/// Fetch the models of every profile the daemon is not already serving, so
+/// a language added earlier is usable without a dictation having to wait.
+/// The active profile is left to the daemon, which provisions its own
+/// selection as it starts.
+fn download_inactive_profiles(
+    settings: &config::SessionSettings,
+    model_downloads: &downloads::ModelDownloads,
+) {
+    let active = settings.models();
+    settings
+        .languages
+        .iter()
+        .map(config::LanguageProfile::selection)
+        .filter(|selection| selection != &active)
+        .for_each(|selection| model_downloads.ensure(&selection));
 }
 
 fn main() -> Result<()> {
@@ -203,7 +227,12 @@ fn main() -> Result<()> {
         Some(phase_tx.clone()),
         session_settings.lock().unwrap().models(),
     );
-    let model_selection = daemon.models.clone();
+    let (download_changed_tx, mut download_changed_rx) = futures::channel::mpsc::unbounded::<()>();
+    let model_downloads =
+        downloads::ModelDownloads::spawn(daemon_bin(), daemon.models.clone(), move || {
+            let _ = download_changed_tx.unbounded_send(());
+        });
+    download_inactive_profiles(&session_settings.lock().unwrap(), &model_downloads);
 
     if let Some(text) = args.first() {
         let text = text.clone();
@@ -301,10 +330,17 @@ fn main() -> Result<()> {
     let v_keycode = Arc::new(AtomicU32::new(keymap::ANSI_V.into()));
     let paste_keycode = v_keycode.clone();
     let loop_settings = session_settings.clone();
+    let loop_downloads = model_downloads.clone();
     let reprocess = crate::transport::ReprocessHandle::new(daemon.chunk_tx.clone(), vad_model);
     thread::spawn(move || {
-        let dictations =
-            session::Dictations::new(recorder, daemon, loop_settings, phase_tx, paste_keycode);
+        let dictations = session::Dictations::new(
+            recorder,
+            daemon,
+            loop_downloads,
+            loop_settings,
+            phase_tx,
+            paste_keycode,
+        );
         control_loop(event_rx, hotkeys, dictations)
     });
 
@@ -376,6 +412,16 @@ fn main() -> Result<()> {
             updater::start(cx);
             statusbar::install(cx, &dictation, session_settings.clone(), reprocess);
             let settings_signal = cx.new(|_| SettingsSignal);
+            let downloads_signal = cx.new(|_| DownloadsSignal);
+            cx.spawn({
+                let downloads_signal = downloads_signal.clone();
+                async move |cx| {
+                    while download_changed_rx.next().await.is_some() {
+                        downloads_signal.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            })
+            .detach();
             cx.set_global(AppServices {
                 dictation,
                 hotkey: HotkeyRebind {
@@ -384,7 +430,8 @@ fn main() -> Result<()> {
                     record_id,
                     suspended: std::cell::Cell::new(false),
                 },
-                models: model_selection,
+                downloads: model_downloads,
+                downloads_signal,
                 settings_signal,
             });
             let settings = session_settings.lock().unwrap();

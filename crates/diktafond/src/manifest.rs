@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
@@ -308,21 +308,91 @@ pub fn ensure_selected_models(
     selection: &diktafon_protocol::ModelSelection,
     progress: &mut dyn FnMut(&str, u64, u64),
 ) -> Result<()> {
+    let selected = selected_models(selection)?;
+    let files = selected_files(&selected);
+    let directories: Vec<_> = selected
+        .iter()
+        .filter_map(|model| model.directory.as_deref())
+        .collect();
+    fs::create_dir_all(models_dir)?;
+    let _lock = DownloadLock::acquire(models_dir)?;
+    ensure_files(models_dir, &files, &directories, progress)
+}
+
+/// [`ensure_selected_models`] with progress summed over the files that are
+/// missing: `progress` receives `(downloaded_bytes, total_bytes)`.
+pub fn fetch_selection(
+    models_dir: &Path,
+    selection: &diktafon_protocol::ModelSelection,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    let files = selected_files(&selected_models(selection)?);
+    let mut selection_progress = SelectionProgress::new(models_dir, &files);
+    ensure_selected_models(models_dir, selection, &mut |file, downloaded, _| {
+        let (downloaded_bytes, total_bytes) = selection_progress.record(file, downloaded);
+        progress(downloaded_bytes, total_bytes);
+    })
+}
+
+fn selected_models(selection: &diktafon_protocol::ModelSelection) -> Result<Vec<&'static Model>> {
     validate_selection(selection)?;
     let mut selected = vec![model(&selection.transcription)?];
     if !selection.polishing.is_empty() {
         selected.push(model(&selection.polishing)?);
     }
-    let files: Vec<_> = selected
+    Ok(selected)
+}
+
+fn selected_files(selected: &[&Model]) -> Vec<ModelFile> {
+    selected
         .iter()
-        .copied()
         .flat_map(|model| model.files.iter().cloned())
-        .collect();
-    let directories: Vec<_> = selected
-        .iter()
-        .filter_map(|model| model.directory.as_deref())
-        .collect();
-    ensure_files(models_dir, &files, &directories, progress)
+        .collect()
+}
+
+/// Bytes downloaded across the missing files of a set, where each file
+/// reports only its own progress. Files already on disk are left out, so the
+/// total is what this fetch has to download.
+struct SelectionProgress {
+    total_bytes: u64,
+    downloaded_by_file: HashMap<String, u64>,
+}
+
+impl SelectionProgress {
+    fn new(models_dir: &Path, files: &[ModelFile]) -> Self {
+        let total_bytes = files
+            .iter()
+            .filter(|file| download_path(models_dir, &file.dest).is_some())
+            .map(|file| file.size)
+            .sum();
+        Self {
+            total_bytes,
+            downloaded_by_file: HashMap::new(),
+        }
+    }
+
+    /// Returns `(downloaded_bytes, total_bytes)` for the whole set.
+    fn record(&mut self, file: &str, downloaded_bytes: u64) -> (u64, u64) {
+        self.downloaded_by_file
+            .insert(file.to_string(), downloaded_bytes);
+        (self.downloaded_by_file.values().sum(), self.total_bytes)
+    }
+}
+
+/// Held while model files are fetched. The daemon and a `--fetch-models` run
+/// can want the same file at once, and two writers would corrupt its
+/// `.partial`. Whoever comes second waits and then finds the file present.
+struct DownloadLock(#[allow(dead_code)] fs::File);
+
+impl DownloadLock {
+    fn acquire(models_dir: &Path) -> Result<Self> {
+        let path = models_dir.join(".download.lock");
+        let file =
+            fs::File::create(&path).with_context(|| format!("creating {}", path.display()))?;
+        file.lock()
+            .with_context(|| format!("locking {}", path.display()))?;
+        Ok(Self(file))
+    }
 }
 
 fn ensure_files(
@@ -587,6 +657,28 @@ mod tests {
         let files = [model_file("model.bin", url, &body)];
         ensure_files(&dir, &files, &[], &mut |_, _, _| {}).unwrap();
         assert_eq!(fs::read(dir.join("model.bin")).unwrap(), body);
+    }
+
+    #[test]
+    fn selection_progress_covers_only_the_missing_files() {
+        let body = test_body();
+        let size = body.len() as u64;
+        let (url, _) = serve(body.clone(), Behavior::Normal);
+        let dir = models_dir("selection-progress");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("present.bin"), &body).unwrap();
+        let files = [
+            model_file("present.bin", String::new(), &body),
+            model_file("missing.bin", url, &body),
+        ];
+        let mut selection_progress = SelectionProgress::new(&dir, &files);
+        let mut reports = Vec::new();
+        ensure_files(&dir, &files, &[], &mut |file, downloaded, _| {
+            reports.push(selection_progress.record(file, downloaded));
+        })
+        .unwrap();
+        assert!(reports.iter().all(|(_, total)| *total == size));
+        assert_eq!(reports.last(), Some(&(size, size)));
     }
 
     #[test]

@@ -413,7 +413,7 @@ impl MenuBarPopover {
             guard.models()
         };
         let services = cx.global::<crate::AppServices>();
-        services.models.set(models);
+        services.downloads.activate(models);
         let signal = services.settings_signal.clone();
         signal.update(cx, |_, cx| cx.notify());
         cx.notify();

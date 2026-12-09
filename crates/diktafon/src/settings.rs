@@ -6,16 +6,18 @@
 
 use crate::config::{
     HotkeyBehavior, LANGUAGES, LanguageProfile, NO_POLISHING_MODEL, SessionSettings, catalog,
-    language_name, model_size_description, polishing_models_for, transcription_models_for,
+    format_size, language_name, model_size_description, polishing_models_for, selection_models,
+    transcription_models_for,
 };
 use crate::control_line;
+use crate::downloads::DownloadState;
 use crate::icons::DiktafonIcon;
 use crate::permissions;
 use crate::statusbar::DaemonStatus;
 use crate::updater::{self, UpdateCheck};
 use crate::{autostart, statusbar, theme};
 use chrono::{Datelike, Local, NaiveDate};
-use diktafon_protocol::HistoryEntry;
+use diktafon_protocol::{HistoryEntry, ModelSelection};
 use gpui::{
     Animation, AnimationExt, App, AppContext, Bounds, ClipboardItem, Context, Div, Entity,
     ParentElement, Render, SharedString, Stateful, TitlebarOptions, Window, WindowBounds,
@@ -99,6 +101,80 @@ fn polishing_options_for(lang: &str, current: &str, apple_available: bool) -> Mo
         labels,
         descriptions,
     }
+}
+
+/// The summary line of a language whose models are not on disk yet. Sizes
+/// cover only what is left to download, never a model that is already here.
+fn download_summary(
+    models_dir: &std::path::Path,
+    selection: &ModelSelection,
+    state: DownloadState,
+) -> String {
+    match state {
+        DownloadState::Failed => "Download failed. Check your connection.".to_string(),
+        DownloadState::Waiting => {
+            let missing = format_size(missing_bytes(models_dir, selection));
+            format!("Waiting to download · {missing}")
+        }
+        DownloadState::Downloading {
+            downloaded_bytes,
+            total_bytes,
+        } => {
+            let percent = state.percent().unwrap_or(0);
+            let downloaded = format_size(downloaded_bytes);
+            let total = format_size(total_bytes);
+            format!("Downloading {percent}% · {downloaded} of {total}")
+        }
+    }
+}
+
+/// Size of the selection's models that are not on disk.
+fn missing_bytes(models_dir: &std::path::Path, selection: &ModelSelection) -> u64 {
+    selection_models(selection)
+        .iter()
+        .filter(|model| !model.is_downloaded(models_dir))
+        .map(|model| model.size_bytes())
+        .sum()
+}
+
+/// The help line under a model picker while that model is not on disk, or
+/// `None` once it is. A selection's missing models download in order, so the
+/// first one still missing is the one in progress and the rest wait.
+fn model_download_line(
+    models_dir: &std::path::Path,
+    selection: &ModelSelection,
+    model_id: &str,
+    state: DownloadState,
+) -> Option<String> {
+    let missing: Vec<_> = selection_models(selection)
+        .into_iter()
+        .filter(|model| !model.is_downloaded(models_dir))
+        .collect();
+    let model = missing.iter().find(|model| model.id == model_id)?;
+    let size = format_size(model.size_bytes());
+    let waiting = format!("Waiting to download · {size}");
+    let (downloaded_bytes, total_bytes) = match state {
+        DownloadState::Failed => return Some(format!("Not downloaded · {size}")),
+        DownloadState::Waiting => return Some(waiting),
+        DownloadState::Downloading {
+            downloaded_bytes,
+            total_bytes,
+        } => (downloaded_bytes, total_bytes),
+    };
+    let in_progress = missing.first().is_some_and(|first| first.id == model_id);
+    if !in_progress {
+        return Some(waiting);
+    }
+    // What this download already finished is the part of its total that is
+    // no longer missing.
+    let finished_bytes = total_bytes.saturating_sub(missing_bytes(models_dir, selection));
+    let model_bytes = downloaded_bytes
+        .saturating_sub(finished_bytes)
+        .min(model.size_bytes());
+    Some(format!(
+        "Downloading {} of {size}",
+        format_size(model_bytes)
+    ))
 }
 
 fn all_language_options(current: &str) -> (Vec<String>, Vec<SharedString>, usize) {
@@ -488,8 +564,8 @@ impl SettingsWindow {
             }
             *settings.lock().unwrap() = current.clone();
             cx.global::<crate::AppServices>()
-                .models
-                .set(current.models());
+                .downloads
+                .activate(current.models());
         }
 
         let focus_handle = cx.focus_handle();
@@ -720,6 +796,10 @@ impl SettingsWindow {
         })
         .detach();
 
+        let downloads_signal = cx.global::<crate::AppServices>().downloads_signal.clone();
+        cx.observe(&downloads_signal, |_, _, cx| cx.notify())
+            .detach();
+
         // Settings apply as they change, macOS-style; there is no Save button.
 
         cx.subscribe(&history_search, |view, input, event: &InputEvent, cx| {
@@ -920,7 +1000,12 @@ impl SettingsWindow {
             return;
         }
         *self.settings.lock().unwrap() = updated;
-        cx.global::<crate::AppServices>().models.set(models);
+        // The active selection first, so it is ahead of the rest in the queue.
+        let downloads = &cx.global::<crate::AppServices>().downloads;
+        downloads.activate(models);
+        for profile in &self.languages {
+            downloads.ensure(&profile.selection());
+        }
         cx.notify();
     }
 
@@ -1926,27 +2011,58 @@ impl SettingsWindow {
             .child(title.to_uppercase())
     }
 
+    /// A determinate progress line along the bottom edge of a `relative`
+    /// row. `fraction` is 0 to 1.
+    fn progress_line(fraction: f32) -> impl IntoElement {
+        div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .h(px(2.))
+            .bg(rgba(theme::SURFACE_RAISED | 0xFF))
+            .child(
+                div()
+                    .h_full()
+                    .w(relative(fraction.clamp(0., 1.)))
+                    .bg(rgba(theme::ACCENT_TEXT | 0xFF)),
+            )
+    }
+
     fn language_row_body(
         &self,
         profile: &LanguageProfile,
         multi: bool,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let transcription_description = self
-            .transcription_select
-            .read(cx)
-            .selected_index(cx)
-            .and_then(|index| self.transcription_descriptions.get(index.row))
-            .cloned()
+        let selection = profile.selection();
+        let download = cx
+            .global::<crate::AppServices>()
+            .downloads
+            .state(&selection);
+        let models_dir = diktafon_protocol::models_dir();
+        let download_line = |model_id: &str| {
+            download.and_then(|state| model_download_line(&models_dir, &selection, model_id, state))
+        };
+        let transcription_description = download_line(&profile.transcription_model)
+            .or_else(|| {
+                self.transcription_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .and_then(|index| self.transcription_descriptions.get(index.row))
+                    .cloned()
+            })
             .unwrap_or_default();
         let has_polishers =
             !polishing_models_for(&profile.language, self.apple_available).is_empty();
-        let polishing_description = self
-            .polishing_select
-            .read(cx)
-            .selected_index(cx)
-            .and_then(|index| self.polishing_descriptions.get(index.row))
-            .cloned()
+        let polishing_description = download_line(&profile.polishing_model)
+            .or_else(|| {
+                self.polishing_select
+                    .read(cx)
+                    .selected_index(cx)
+                    .and_then(|index| self.polishing_descriptions.get(index.row))
+                    .cloned()
+            })
             .unwrap_or_default();
         let uses_s1_prompt = has_polishers && profile.polishing_model == "s1-mini-q4-k-m";
         let uses_apple_prompt = has_polishers && profile.polishing_model == "apple-intelligence";
@@ -2056,6 +2172,9 @@ impl SettingsWindow {
         let remaining = remaining_languages(&self.languages);
         let can_add = !remaining.is_empty();
 
+        let downloads = cx.global::<crate::AppServices>().downloads.clone();
+        let models_dir = diktafon_protocol::models_dir();
+
         let mut stack = v_flex().gap(px(20.));
 
         if multi {
@@ -2082,7 +2201,31 @@ impl SettingsWindow {
                 let expanded = self.expanded_lang.as_deref() == Some(profile.language.as_str());
                 let code_upper = profile.language.to_uppercase();
                 let name = language_name(&profile.language).to_string();
-                let summary = profile.summary_line(self.apple_available);
+                let selection = profile.selection();
+                let download = downloads.state(&selection);
+                let summary = match download {
+                    Some(state) => download_summary(&models_dir, &selection, state),
+                    None => profile.summary_line(self.apple_available),
+                };
+                let summary_color = match download {
+                    Some(DownloadState::Failed) => theme::SIGNAL_AMBER,
+                    _ => theme::TEXT_DIM,
+                };
+                let download_fraction = download
+                    .and_then(|state| state.percent())
+                    .map(|percent| percent as f32 / 100.);
+                let retry = (download == Some(DownloadState::Failed)).then(|| {
+                    let downloads = downloads.clone();
+                    Button::new(("retry-download", index))
+                        .label("Retry")
+                        .outline()
+                        .small()
+                        .on_click(move |_, _, cx| {
+                            // The row behind the button expands on click.
+                            cx.stop_propagation();
+                            downloads.retry(&selection);
+                        })
+                });
                 let toggle_code = profile.language.clone();
 
                 v_flex()
@@ -2092,6 +2235,7 @@ impl SettingsWindow {
                     .child(
                         h_flex()
                             .id(("lang-row", index))
+                            .relative()
                             .w_full()
                             .px(px(16.))
                             .py(px(14.))
@@ -2105,6 +2249,7 @@ impl SettingsWindow {
                             }))
                             .child(
                                 v_flex()
+                                    .flex_1()
                                     .gap(px(2.))
                                     .min_w_0()
                                     .child(
@@ -2136,11 +2281,12 @@ impl SettingsWindow {
                                         div()
                                             .font_family(theme::FONT_MONO)
                                             .text_size(px(12.))
-                                            .text_color(rgba(theme::TEXT_DIM | 0xFF))
+                                            .text_color(rgba(summary_color | 0xFF))
                                             .truncate()
                                             .child(summary),
                                     ),
                             )
+                            .children(retry)
                             .child(
                                 Icon::new(if expanded {
                                     IconName::ChevronDown
@@ -2149,7 +2295,8 @@ impl SettingsWindow {
                                 })
                                 .size(px(14.))
                                 .text_color(rgba(theme::TEXT_FAINT | 0xFF)),
-                            ),
+                            )
+                            .children(download_fraction.map(Self::progress_line)),
                     )
                     .when(expanded, |row| {
                         row.child(self.language_row_body(profile, multi, cx))
@@ -3126,6 +3273,84 @@ mod tests {
 
         let de = polishing_options_for("de", NO_POLISHING_MODEL, true);
         assert!(de.ids.is_empty());
+    }
+
+    fn empty_models_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("dkt-settings-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    fn put_on_disk(models_dir: &std::path::Path, model_id: &str) {
+        let model = catalog().models.iter().find(|m| m.id == model_id).unwrap();
+        for file in &model.files {
+            let path = models_dir.join(&file.path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+    }
+
+    #[test]
+    fn a_language_row_summarizes_what_is_left_to_download() {
+        let models_dir = empty_models_dir("summary");
+        let selection = LanguageProfile::default_for("hr").selection();
+        let halfway = DownloadState::Downloading {
+            downloaded_bytes: 594_000_000,
+            total_bytes: 1_414_662_208,
+        };
+        assert_eq!(
+            download_summary(&models_dir, &selection, halfway),
+            "Downloading 41% · 594 MB of 1.41 GB"
+        );
+        assert_eq!(
+            download_summary(&models_dir, &selection, DownloadState::Failed),
+            "Download failed. Check your connection."
+        );
+        assert_eq!(
+            download_summary(&models_dir, &selection, DownloadState::Waiting),
+            "Waiting to download · 1.41 GB"
+        );
+
+        put_on_disk(&models_dir, &selection.polishing);
+        assert_eq!(
+            download_summary(&models_dir, &selection, DownloadState::Waiting),
+            "Waiting to download · 837 MB"
+        );
+    }
+
+    #[test]
+    fn each_missing_model_reports_its_own_share_of_the_download() {
+        let models_dir = empty_models_dir("share");
+        let selection = LanguageProfile::default_for("hr").selection();
+        let (transcription, polishing) = (&selection.transcription, &selection.polishing);
+        let line = |model_id: &str, downloaded_bytes: u64| {
+            let state = DownloadState::Downloading {
+                downloaded_bytes,
+                total_bytes: 1_414_662_208,
+            };
+            model_download_line(&models_dir, &selection, model_id, state)
+        };
+        let some = |text: &str| Some(text.to_string());
+
+        assert_eq!(
+            line(transcription, 312_000_000),
+            some("Downloading 312 MB of 837 MB")
+        );
+        assert_eq!(
+            line(polishing, 312_000_000),
+            some("Waiting to download · 578 MB")
+        );
+        assert_eq!(
+            model_download_line(&models_dir, &selection, polishing, DownloadState::Failed),
+            some("Not downloaded · 578 MB")
+        );
+
+        put_on_disk(&models_dir, transcription);
+        assert_eq!(line(transcription, 936_664_032), None);
+        assert_eq!(
+            line(polishing, 936_664_032),
+            some("Downloading 100 MB of 578 MB")
+        );
     }
 
     #[test]

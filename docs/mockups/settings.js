@@ -4,7 +4,7 @@
 //! confirm, copy flash) to be a component itself.
 
 import { LitElement, html, css } from 'https://esm.sh/lit@3.3.3';
-import './dk.js?v=5';
+import { reset } from './dk.js?v=7';
 
 const SECTIONS = [
   { id: 'general', label: 'General', icon: '⚙', title: 'General' },
@@ -356,3 +356,212 @@ export class DkHistory extends LitElement {
   }
 }
 customElements.define('dk-history', DkHistory);
+
+/// Catalog models the Languages specimens draw on: display name, the short
+/// name the collapsed row shows, and the download size.
+const MODELS = {
+  cohereNano: { name: 'Cohere Transcribe 2.0 Nano', short: 'Cohere Nano', mb: 386 },
+  dictateHr: { name: 'Diktafon Dictate HR 1', short: 'Dictate HR 1', mb: 837 },
+  s1Mini: { name: 'S1-mini by Superwhisper', short: 'S1-mini', mb: 484 },
+  polisherHr: { name: 'Diktafon Polisher HR 1', short: 'Polisher HR 1', mb: 578 },
+};
+
+const LANGUAGE_PROFILES = {
+  en: { code: 'en', name: 'English', transcription: MODELS.cohereNano, polishing: MODELS.s1Mini },
+  hr: { code: 'hr', name: 'Croatian', transcription: MODELS.dictateHr, polishing: MODELS.polisherHr },
+  de: { code: 'de', name: 'German', transcription: MODELS.cohereNano, polishing: null },
+};
+
+/// Each scenario lists the configured languages as `code:state` or
+/// `code:state:downloadedMb`. A language whose models are all on disk is
+/// `ready`. Only one language downloads at a time, the rest are `waiting`.
+const LANGUAGE_SCENARIOS = {
+  added: ['en:ready', 'hr:downloading:514'],
+  queue: ['en:ready', 'hr:downloading:1090', 'de:waiting'],
+  failed: ['en:ready', 'hr:failed:514'],
+};
+
+const SIMULATED_MB_PER_TICK = 24;
+const SIMULATION_TICK_MS = 120;
+
+function formatSize(mb) {
+  return mb >= 1000 ? `${(mb / 1000).toFixed(2)} GB` : `${Math.round(mb)} MB`;
+}
+
+function profileModels(profile) {
+  return [profile.transcription, profile.polishing].filter(Boolean);
+}
+
+function profileTotalMb(profile) {
+  return profileModels(profile).reduce((total, model) => total + model.mb, 0);
+}
+
+/// Models download one after another, so a model's share of the profile's
+/// downloaded megabytes is whatever is left after the models before it.
+function modelDownloadedMb(profile, model) {
+  let remaining = profile.downloadedMb;
+  for (const candidate of profileModels(profile)) {
+    const share = Math.min(remaining, candidate.mb);
+    if (candidate === model) return share;
+    remaining -= share;
+  }
+  return 0;
+}
+
+/// The Languages pane of Settings > Models: one expandable row per language.
+/// A language starts downloading its models the moment it is added, and the
+/// row reports that until the language is usable.
+export class DkLanguages extends LitElement {
+  static properties = {
+    scenario: { type: String },
+    frozen: { type: Boolean },
+    collapsed: { type: Boolean },
+    _profiles: { state: true },
+    _expanded: { state: true },
+    _picking: { state: true },
+  };
+  static styles = [reset, css`
+    :host { display: block; }
+    .stack { display: flex; flex-direction: column; gap: 20px; }
+    .add { position: relative; display: flex; }
+    dk-menu { position: absolute; left: 0; bottom: 48px; }
+  `];
+  constructor() {
+    super();
+    this.scenario = 'added';
+    this.frozen = false;
+    this.collapsed = false;
+    this._profiles = [];
+    this._expanded = null;
+    this._picking = false;
+  }
+  connectedCallback() {
+    super.connectedCallback();
+    this._profiles = LANGUAGE_SCENARIOS[this.scenario].map((entry) => {
+      const [code, state, downloadedMb] = entry.split(':');
+      return { ...LANGUAGE_PROFILES[code], state, downloadedMb: Number(downloadedMb ?? 0) };
+    });
+    const unfinished = this._profiles.find((profile) => profile.state !== 'ready');
+    this._expanded = this.collapsed ? null : (unfinished?.code ?? null);
+    if (!this.frozen) {
+      this._ticker = setInterval(() => this._advanceDownloads(), SIMULATION_TICK_MS);
+    }
+  }
+  disconnectedCallback() {
+    super.disconnectedCallback();
+    clearInterval(this._ticker);
+  }
+  _advanceDownloads() {
+    const active = this._profiles.find((profile) => profile.state === 'downloading');
+    if (active) {
+      active.downloadedMb += SIMULATED_MB_PER_TICK;
+      if (active.downloadedMb >= profileTotalMb(active)) active.state = 'ready';
+    } else {
+      const next = this._profiles.find((profile) => profile.state === 'waiting');
+      if (next) next.state = 'downloading';
+    }
+    this.requestUpdate();
+  }
+  _toggle(code) {
+    this._expanded = this._expanded === code ? null : code;
+  }
+  _retry(profile) {
+    const busy = this._profiles.some((other) => other.state === 'downloading');
+    profile.state = busy ? 'waiting' : 'downloading';
+    this.requestUpdate();
+  }
+  _remaining() {
+    const configured = new Set(this._profiles.map((profile) => profile.code));
+    return Object.values(LANGUAGE_PROFILES).filter((profile) => !configured.has(profile.code));
+  }
+  _add(language) {
+    const busy = this._profiles.some((profile) => profile.state === 'downloading');
+    const state = busy ? 'waiting' : 'downloading';
+    this._profiles = [...this._profiles, { ...language, state, downloadedMb: 0 }];
+    this._expanded = language.code;
+    this._picking = false;
+  }
+  _summary(profile) {
+    const total = formatSize(profileTotalMb(profile));
+    if (profile.state === 'downloading') {
+      const percent = Math.floor((profile.downloadedMb / profileTotalMb(profile)) * 100);
+      return `Downloading ${percent}% · ${formatSize(profile.downloadedMb)} of ${total}`;
+    }
+    if (profile.state === 'waiting') return `Waiting to download · ${total}`;
+    if (profile.state === 'failed') return 'Download failed. Check your connection.';
+    const polishing = profile.polishing ? `+ ${profile.polishing.short}` : '· No polishing';
+    return `${profile.transcription.short} ${polishing}`;
+  }
+  _modelHelp(profile, model) {
+    const size = formatSize(model.mb);
+    const downloaded = modelDownloadedMb(profile, model);
+    if (profile.state === 'ready' || downloaded >= model.mb) return `Size: ${size}`;
+    if (profile.state === 'downloading' && downloaded > 0) {
+      return `Downloading ${formatSize(downloaded)} of ${size}`;
+    }
+    if (profile.state === 'failed') return `Not downloaded · ${size}`;
+    return `Waiting to download · ${size}`;
+  }
+  _progress(profile) {
+    if (profile.state !== 'downloading') return undefined;
+    return (profile.downloadedMb / profileTotalMb(profile)) * 100;
+  }
+  _body(profile) {
+    return html`
+      <dk-subsection label="Transcription">
+        <dk-field label="Transcription model" help=${this._modelHelp(profile, profile.transcription)}>
+          <dk-select value=${profile.transcription.name}></dk-select>
+        </dk-field>
+      </dk-subsection>
+      <dk-subsection label="Polishing" divided>
+        ${profile.polishing
+          ? html`<dk-field label="Polishing model" help=${this._modelHelp(profile, profile.polishing)}>
+              <dk-select value=${profile.polishing.name}></dk-select>
+            </dk-field>`
+          : html`<dk-notice>${profile.name} is pasted as transcribed. Polishing is not available for this language yet.</dk-notice>`}
+      </dk-subsection>
+    `;
+  }
+  _item(profile) {
+    const failed = profile.state === 'failed';
+    return html`<dk-disclosure
+      label=${profile.name}
+      summary=${this._summary(profile)}
+      tone=${failed ? 'warning' : 'neutral'}
+      .progress=${this._progress(profile)}
+      ?open=${this._expanded === profile.code}
+      @dk-toggle=${() => this._toggle(profile.code)}
+    >
+      <dk-tag slot="tag">${profile.code.toUpperCase()}</dk-tag>
+      ${failed
+        ? html`<dk-button slot="action" small @click=${() => this._retry(profile)}>Retry</dk-button>`
+        : ''}
+      ${this._body(profile)}
+    </dk-disclosure>`;
+  }
+  render() {
+    const remaining = this._remaining();
+    return html`<div class="stack">
+      <dk-control-row
+        label="Detect language automatically"
+        help="Switches while you speak. Only one language stays in memory at a time."
+      >
+        <dk-switch on></dk-switch>
+      </dk-control-row>
+      <dk-disclosure-list>${this._profiles.map((profile) => this._item(profile))}</dk-disclosure-list>
+      <div class="add">
+        ${this._picking
+          ? html`<dk-menu label="Add language">
+              ${remaining.map(
+                (language) => html`<dk-menu-item @click=${() => this._add(language)}>
+                  ${language.name}<dk-tag slot="trailing" sunken>${language.code.toUpperCase()}</dk-tag>
+                </dk-menu-item>`,
+              )}
+            </dk-menu>`
+          : ''}
+        <dk-button @click=${() => (this._picking = !this._picking && remaining.length > 0)}>Add language</dk-button>
+      </div>
+    </div>`;
+  }
+}
+customElements.define('dk-languages', DkLanguages);

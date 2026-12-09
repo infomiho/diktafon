@@ -5,8 +5,9 @@
 //! decided here, so the lifecycle can be read in one place.
 
 use crate::capture::{AutoLanguageGate, ChunkRouter, Recorder, Session};
-use crate::config::{HotkeyBehavior, SessionSettings};
+use crate::config::{HotkeyBehavior, SessionSettings, language_name};
 use crate::dictation::PhaseEvent;
+use crate::downloads::{DownloadState, ModelDownloads};
 use crate::permissions;
 use crate::slid::LanguageIdentifier;
 use crate::transport::{DaemonClient, ModelSelectionControl};
@@ -100,11 +101,15 @@ struct Live {
     /// Filename the recording is retained under, minted at press and already
     /// sent to the daemon for the history link; `None` when retention is off.
     recording: Option<String>,
+    /// Set when auto-detect heard a language whose models are not on disk:
+    /// the reason to show, for a session the daemon was never told about.
+    rejection: Arc<Mutex<Option<String>>>,
 }
 
 pub struct Dictations {
     recorder: Recorder,
     daemon: DaemonClient,
+    downloads: ModelDownloads,
     /// `None` when the audio device could not be opened at all; dictation
     /// still works, silently.
     sounds: Option<sounds::Sounds>,
@@ -122,6 +127,7 @@ impl Dictations {
     pub fn new(
         recorder: Recorder,
         daemon: DaemonClient,
+        downloads: ModelDownloads,
         settings: Arc<Mutex<SessionSettings>>,
         phases: futures::channel::mpsc::UnboundedSender<PhaseEvent>,
         v_keycode: Arc<AtomicU32>,
@@ -140,6 +146,7 @@ impl Dictations {
         Self {
             recorder,
             daemon,
+            downloads,
             sounds,
             settings,
             phases,
@@ -198,6 +205,13 @@ impl Dictations {
             self.ended(Some("Allow the microphone in Settings".into()), false);
             return;
         }
+        if let Some(reason) = self.unready_active_language() {
+            eprintln!("{reason}");
+            self.play(sounds::Cue::Error);
+            self.emit(PhaseEvent::RecordingArmed);
+            self.ended(Some(reason), false);
+            return;
+        }
         let pressed_at = Instant::now();
         // Before the recorder: the daemon may have to be spawned and load its
         // models, and that runs while the user is still speaking.
@@ -230,6 +244,7 @@ impl Dictations {
             )
         };
         let recording_name = recording.as_deref().unwrap_or_default().to_owned();
+        let rejection = Arc::new(Mutex::new(None));
         let router = if auto_mode {
             LanguageIdentifier::warm_in_background(self.slid.clone());
             let slid = self.slid.clone();
@@ -237,12 +252,20 @@ impl Dictations {
             let models = self.daemon.models.clone();
             let phases = self.phases.clone();
             let rec_name = recording_name.clone();
+            let downloads = self.downloads.clone();
+            let rejection = rejection.clone();
             ChunkRouter::Auto(AutoLanguageGate::new(
                 self.daemon.chunk_tx.clone(),
                 move |audio| {
                     let detected = identify_or_fallback(&slid, audio, &configured, &fallback);
                     println!("detected language: {detected}");
-                    apply_locked_language(&detected, &rec_name, &settings, &models, &phases, true)
+                    if let Some(reason) = unready_language(&detected, &settings, &downloads) {
+                        *rejection.lock().unwrap() = Some(reason);
+                        return None;
+                    }
+                    Some(apply_locked_language(
+                        &detected, &rec_name, &settings, &models, &phases, true,
+                    ))
                 },
             ))
         } else {
@@ -309,6 +332,7 @@ impl Dictations {
             behavior,
             muted,
             recording,
+            rejection,
         });
         self.emit(PhaseEvent::RecordingStarted);
     }
@@ -332,6 +356,14 @@ impl Dictations {
             && let Err(e) = crate::recordings::save(name, &captured.samples)
         {
             eprintln!("retaining the recording failed: {e:#}");
+        }
+        // A rejected session never reached the daemon, so no result is owed.
+        let rejected = live.rejection.lock().unwrap().take();
+        if let Some(reason) = rejected {
+            eprintln!("{reason}");
+            self.play(sounds::Cue::Error);
+            self.ended(Some(reason), false);
+            return;
         }
 
         let (mut error, mut outcome) = classify(self.daemon.finish(), |text| {
@@ -400,6 +432,19 @@ impl Dictations {
             .is_some_and(|at| at >= pressed_at)
     }
 
+    /// Why the pinned language cannot be dictated yet, if its models are not
+    /// on disk. Auto-detect answers this per dictation, once it knows the
+    /// language.
+    fn unready_active_language(&self) -> Option<String> {
+        let settings = self.settings.lock().unwrap();
+        if settings.is_auto_detect_active() {
+            return None;
+        }
+        let profile = settings.active_profile();
+        let state = self.downloads.state(&profile.selection())?;
+        Some(unready_message(&profile.language, state))
+    }
+
     fn play(&self, cue: sounds::Cue) {
         // The guard is dropped before playing: the settings window writes this
         // same mutex from the UI thread.
@@ -451,6 +496,37 @@ fn identify_or_fallback(
         .unwrap_or_else(|| fallback.to_string())
 }
 
+/// Why `language` cannot be dictated yet, if its models are not on disk.
+fn unready_language(
+    language: &str,
+    settings: &Arc<Mutex<SessionSettings>>,
+    downloads: &ModelDownloads,
+) -> Option<String> {
+    let selection = settings
+        .lock()
+        .unwrap()
+        .languages
+        .iter()
+        .find(|profile| profile.language == language)?
+        .selection();
+    let state = downloads.state(&selection)?;
+    Some(unready_message(language, state))
+}
+
+/// The pill text for a dictation in a language that is not downloaded yet.
+/// Kept short: the pill stops growing at 260px, about 28 characters of text.
+fn unready_message(language: &str, state: DownloadState) -> String {
+    let name = language_name(language);
+    match state {
+        DownloadState::Failed => format!("{name} download failed"),
+        DownloadState::Waiting => format!("{name} download queued"),
+        DownloadState::Downloading { .. } => {
+            let percent = state.percent().unwrap_or(0);
+            format!("{name} downloading {percent}%")
+        }
+    }
+}
+
 fn apply_locked_language(
     locked_lang: &str,
     recording: &str,
@@ -485,6 +561,37 @@ fn recording_secs(pressed_at: Instant, mic_ready_ms: u64, stopped_at: Instant) -
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unready_language_says_why_in_the_pill() {
+        let halfway = DownloadState::Downloading {
+            downloaded_bytes: 42,
+            total_bytes: 100,
+        };
+        assert_eq!(unready_message("hr", halfway), "Croatian downloading 42%");
+        assert_eq!(
+            unready_message("hr", DownloadState::Waiting),
+            "Croatian download queued"
+        );
+        assert_eq!(
+            unready_message("hr", DownloadState::Failed),
+            "Croatian download failed"
+        );
+    }
+
+    #[test]
+    fn unready_messages_fit_the_pill_for_every_language() {
+        let done = DownloadState::Downloading {
+            downloaded_bytes: 100,
+            total_bytes: 100,
+        };
+        for (code, _) in crate::config::LANGUAGES {
+            for state in [done, DownloadState::Waiting, DownloadState::Failed] {
+                let message = unready_message(code, state);
+                assert!(message.chars().count() <= 28, "{message}");
+            }
+        }
+    }
 
     #[test]
     fn outcome_labels_match_the_timings_format() {
