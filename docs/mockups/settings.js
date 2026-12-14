@@ -66,28 +66,49 @@ export class DkSettingsWindow extends LitElement {
 }
 customElements.define('dk-settings-window', DkSettingsWindow);
 
+/// The configured languages, in the order a rerun offers them, with the
+/// models a rerun in that language goes through.
+const LANGUAGES = [
+  { code: 'en', name: 'English', models: 'Cohere Nano' },
+  { code: 'hr', name: 'Croatian', models: 'Dictate HR 1 + Polisher HR 1' },
+];
+
 /// Demo dictations: `audio` true has a clip, `'missing'` had one, false never did.
+/// `lang` is the language it was dictated in; `reruns` holds what a rerun in
+/// each language returns, falling back to the original text.
 const HISTORY = [
   {
     day: 'Today',
     rows: [
       {
+        time: '10:41',
+        lang: 'en',
+        text: "A sutra audacity, pentasty, I'm sastanax filippum, oko code review. Podsjeti me pola sata prije.",
+        audio: true,
+        reruns: {
+          hr: 'Sutra u 10:15 imam sastanak s Filipom oko code reviewa. Podsjeti me pola sata prije.',
+        },
+      },
+      {
         time: '10:37',
+        lang: 'en',
         text: 'Where we kind of have the jobs refactor in PR 1. Then we do this: isolated groups refactor in PR 2, and then we add the managed processes and anodamone removal in PR 3. How does that sound? How would that look like?',
         audio: true,
         rerun: {
-          caption: 'Canary 1B Flash + S1-mini',
+          lang: 'en',
           text: 'Where we kind of have the jobs refactor in PR 1. Then we do this: isolated groups refactor in PR 2, and then we add the managed processes and a daemon removal in PR 3. How does that sound? How would that look like?',
         },
       },
       {
         time: '09:31',
+        lang: 'en',
         text: 'Compare that to the dark background we have here.',
         audio: true,
         working: true,
       },
       {
         time: '09:28',
+        lang: 'en',
         text: "It doesn't really look good when there is a light background behind it. This leads me to believe that maybe we shouldn't be doing so much transparency.",
         audio: false,
       },
@@ -97,7 +118,14 @@ const HISTORY = [
     day: 'Yesterday',
     rows: [
       {
+        time: '16:20',
+        lang: 'hr',
+        text: 'Danas sam deployao novu verziju backenda na staging. Pull request je prošao sve testove, ali code review još čeka Tomislava.',
+        audio: true,
+      },
+      {
         time: '14:02',
+        lang: 'en',
         text: "Penguin Enterprises' flagship Master 3000 utilizes a proprietary cryo-resistant polymer blend rated for continuous operation at temperatures down to minus 60 degrees.",
         audio: 'missing',
       },
@@ -105,10 +133,15 @@ const HISTORY = [
   },
 ];
 
-/// The History pane: day-grouped rows with play, copy, and delete. Delete
-/// removes the whole dictation, transcript and clip together.
+/// The History pane: day-grouped rows with play, rerun, copy, and delete.
+/// Delete removes the whole dictation, transcript and clip together. Each
+/// row is tagged with the language it was dictated in, and a rerun asks for
+/// the language first. `scenario` freezes the top row: `menu` with the rerun
+/// menu open, `rerun` with its Croatian rerun landed.
 export class DkHistory extends LitElement {
   static properties = {
+    scenario: { type: String },
+    _menu: { state: true },
     _days: { state: true },
     _playing: { state: true },
     _copied: { state: true },
@@ -128,10 +161,14 @@ export class DkHistory extends LitElement {
       padding: 13px 14px; margin: 0 -14px; border-radius: 8px;
     }
     .hrow:hover { background: var(--surface-raised); }
-    .htime {
-      width: 40px; flex-shrink: 0; font-size: 13px; color: var(--faint);
-      font-variant-numeric: tabular-nums; padding-top: 1px;
+    .hspine {
+      width: 40px; flex-shrink: 0; display: flex; flex-direction: column;
+      align-items: flex-start; gap: 6px; padding-top: 1px;
     }
+    .htime { font-size: 13px; color: var(--faint); font-variant-numeric: tabular-nums; }
+    .rerun-anchor { position: relative; }
+    .rerun-anchor dk-menu { position: absolute; top: 32px; left: 0; z-index: 1; width: 200px; }
+    .menu-note { font-size: 12px; color: var(--faint); }
     .hmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
     .htext {
       font-size: 15px; line-height: 1.5; color: var(--on-surface);
@@ -151,7 +188,7 @@ export class DkHistory extends LitElement {
       background: color-mix(in srgb, var(--status-ok) 22%, transparent);
       border-radius: 3px; padding: 0 1px;
     }
-    .rcap { font-size: 13px; color: var(--faint); }
+    .rcap { font-size: 13px; color: var(--faint); display: flex; align-items: center; gap: 8px; }
     .skel { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
     .skel i {
       display: block; height: 14px; border-radius: 4px;
@@ -170,6 +207,8 @@ export class DkHistory extends LitElement {
   `;
   constructor() {
     super();
+    this.scenario = '';
+    this._menu = null;
     this._days = structuredClone(HISTORY);
     this._playing = null;
     this._copied = null;
@@ -177,6 +216,40 @@ export class DkHistory extends LitElement {
   }
   _rowId(day, ix) {
     return `${day}:${ix}`;
+  }
+  willUpdate(changed) {
+    if (!changed.has('scenario')) return;
+    const top = this._days[0].rows[0];
+    if (this.scenario === 'menu') this._menu = this._rowId(this._days[0].day, 0);
+    if (this.scenario === 'rerun') top.rerun = { lang: 'hr', text: top.reruns.hr };
+  }
+  _toggleMenu(day, ix) {
+    const id = this._rowId(day, ix);
+    this._menu = this._menu === id ? null : id;
+  }
+  /// Rerun the clip in the chosen language, through that language's models.
+  _rerunIn(day, ix, lang) {
+    this._menu = null;
+    const row = this._days.find((g) => g.day === day)?.rows[ix];
+    if (!row) return;
+    delete row.rerun;
+    row.working = true;
+    this.requestUpdate();
+    setTimeout(() => {
+      row.working = false;
+      row.rerun = { lang, text: row.reruns?.[lang] ?? row.text };
+      this.requestUpdate();
+    }, 1200);
+  }
+  _rerunMenu(row, day, ix) {
+    return html`<dk-menu label="Rerun in">
+      ${LANGUAGES.map(
+        (language) => html`<dk-menu-item @click=${() => this._rerunIn(day, ix, language.code)}>
+          Rerun in ${language.name}
+          ${language.code === row.lang ? html`<span slot="trailing" class="menu-note">used</span>` : ''}
+        </dk-menu-item>`,
+      )}
+    </dk-menu>`;
   }
   _togglePlay(day, ix) {
     const id = this._rowId(day, ix);
@@ -267,7 +340,10 @@ export class DkHistory extends LitElement {
         (t) => (t.changed ? html`<span class="chg">${t.text}</span> ` : html`${t.text} `),
       )}</div>
       <div class="rfoot">
-        <div class="rcap">${row.rerun.caption}</div>
+        <div class="rcap">
+          <dk-tag sunken>${row.rerun.lang.toUpperCase()}</dk-tag>
+          ${LANGUAGES.find((language) => language.code === row.rerun.lang).models}
+        </div>
         <div class="ractions">
           <dk-icon-btn icon="accept" label="Accept rerun" accent @click=${() =>
             this._acceptRerun(day, ix)}></dk-icon-btn>
@@ -303,11 +379,15 @@ export class DkHistory extends LitElement {
         ?active=${playing}
         @click=${() => this._togglePlay(day, ix)}
       ></dk-icon-btn>`);
-      // Placeholder for t70.3: reruns the clip through the selected models.
-      buttons.push(html`<dk-icon-btn
-        icon="retranscribe"
-        label="Retranscribe with current models"
-      ></dk-icon-btn>`);
+      buttons.push(html`<span class="rerun-anchor">
+        <dk-icon-btn
+          icon="retranscribe"
+          label="Rerun in a language"
+          ?active=${this._menu === id}
+          @click=${() => this._toggleMenu(day, ix)}
+        ></dk-icon-btn>
+        ${this._menu === id ? this._rerunMenu(row, day, ix) : ''}
+      </span>`);
     }
     buttons.push(html`<dk-icon-btn
       icon="copy"
@@ -333,7 +413,10 @@ export class DkHistory extends LitElement {
             ${group.rows.map(
               (row, ix) => html`
                 <div class="hrow">
-                  <div class="htime">${row.time}</div>
+                  <div class="hspine">
+                    <span class="htime">${row.time}</span>
+                    <dk-tag sunken>${row.lang.toUpperCase()}</dk-tag>
+                  </div>
                   <div class="hmain">
                     <div class="htext">${row.text}</div>
                     <div class="hactions">${this._rowButtons(row, group.day, ix)}</div>

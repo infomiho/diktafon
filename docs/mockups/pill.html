@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Diktafon pill prototype</title>
-<script type="module" src="./pill.js?v=2"></script>
+<script type="module" src="./pill.js?v=4"></script>
 <style>
   @font-face { font-family: "Chakra Petch"; src: url("../../crates/diktafon/assets/fonts/ChakraPetch-SemiBold.ttf"); font-weight: 600; }
   :root {
@@ -33,6 +33,7 @@
     display: flex; align-items: center;
   }
   .controls button.active, .controls label.on { background: #9843C0; border-color: transparent; }
+  .controls .kbd { margin-left: 8px; color: var(--faint); }
   .stage { height: 110px; display: flex; align-items: center; }
 
   .rm-note { font-size: 12px; color: var(--muted); text-shadow: 0 1px 4px rgba(0,0,0,.7); max-width: 470px; text-align: center; line-height: 1.5; }
@@ -45,6 +46,7 @@
   <button data-phase="recording">Recording</button>
   <button data-phase="transcribing">Transcribing</button>
   <button data-phase="polishing">Polishing</button>
+  <button id="switch">Switch language <span class="kbd">⌥ Tab</span></button>
 </div>
 <div class="controls">
   <button data-beat="bloom">Paste bloom</button>
@@ -55,7 +57,7 @@
 </div>
 
 <div class="stage">
-  <dk-pill></dk-pill>
+  <dk-pill language="en"></dk-pill>
 </div>
 
 <div class="rm-note">
@@ -63,10 +65,12 @@
   Phase changes lerp the grille color instead of hard-cutting. Endings: white bloom wave on
   paste, quiet dim on cancel, steady red hold on error. Enter rises (260ms strong ease-out);
   exit fades content, then sinks along the same path, faster (200ms).
+  Switching language while recording (the configurable hotkey, or the automatic re-check) replays
+  the tag's rise-in with the new code. No text appears and nothing else on the pill changes.
 </div>
 
 <script type="module">
-import './pill.js?v=2';
+import './pill.js?v=4';
 
 const pill = document.querySelector('dk-pill');
 let timeline = [];
@@ -98,6 +102,20 @@ document.querySelectorAll('[data-beat]').forEach((b) => {
     if (pill.phase === 'hidden') pill.showPhase('recording');
     pill.endSession(b.dataset.beat);
   };
+});
+
+// The configurable switch hotkey and the automatic re-check end the same
+// way: the tag's new code rises in.
+function switchLanguage() {
+  if (pill.phase !== 'recording') pill.showPhase('recording');
+  pill.language = pill.language === 'hr' ? 'en' : 'hr';
+}
+document.getElementById('switch').onclick = switchLanguage;
+addEventListener('keydown', (event) => {
+  if (event.altKey && event.code === 'Tab' && !event.repeat) {
+    event.preventDefault();
+    switchLanguage();
+  }
 });
 
 const rm = document.getElementById('rm');

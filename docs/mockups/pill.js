@@ -17,6 +17,8 @@ const COLORS = {
   cancel: [142, 144, 190],
   error: [255, 59, 77],
   bloom: [255, 255, 255],
+  // Pasted and lingering for a follow-up action: the grille rests white.
+  done: [255, 255, 255],
 };
 
 // The app's meter: 16 log-spaced bands over 400-8000Hz (sibilance needs the
@@ -37,6 +39,8 @@ export class DkPill extends LitElement {
   static properties = {
     phase: { type: String, reflect: true },
     reduceMotion: { type: Boolean, attribute: 'reduce-motion', reflect: true },
+    /// Locked language code; shown as the tag beside the recording time.
+    language: { type: String },
   };
   static styles = css`
     :host { display: block; }
@@ -78,6 +82,19 @@ export class DkPill extends LitElement {
     .time {
       font-size: 11px; color: var(--faint);
       font-variant-numeric: tabular-nums;
+    }
+    .readout { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .lang {
+      font-family: var(--font-mono, Menlo, monospace); font-size: 11px; color: var(--muted);
+      white-space: nowrap;
+    }
+    .lang.reveal { animation: lang-reveal 180ms cubic-bezier(0.22, 1, 0.36, 1); }
+    @keyframes lang-reveal {
+      from { opacity: 0; transform: translateY(3px); }
+    }
+    :host([reduce-motion]) .lang.reveal { animation-name: lang-fade; }
+    @keyframes lang-fade {
+      from { opacity: 0; }
     }
     .grille { display: grid; grid-template-columns: repeat(5, auto); gap: 3px; flex-shrink: 0; }
     .grille i { width: 4.5px; height: 4.5px; border-radius: 50%; }
@@ -127,7 +144,10 @@ export class DkPill extends LitElement {
         <div class="content">
           <div class="grille"></div>
           <div class="label"></div>
-          <div class="time"></div>
+          <div class="readout">
+            <span class="lang"></span>
+            <div class="time"></div>
+          </div>
         </div>
         <span class="measurer"></span>
       </div>
@@ -150,7 +170,17 @@ export class DkPill extends LitElement {
       blob.dataset.color = color;
       this._aurora.appendChild(blob);
     });
+    this._lang = root.querySelector('.lang');
+    this._readout = root.querySelector('.readout');
     this._at(400, () => this.showPhase('recording'));
+  }
+  updated(changed) {
+    if (!changed.has('language') || !this._lang) return;
+    this._lang.textContent = (this.language ?? '').toUpperCase();
+    // A new lock (or a switch) rises in, like the app's tag reveal.
+    this._lang.classList.remove('reveal');
+    void this._lang.offsetWidth;
+    if (this.language) this._lang.classList.add('reveal');
   }
   _at(ms, fn) {
     this._visual.push(setTimeout(fn, ms));
@@ -282,12 +312,16 @@ export class DkPill extends LitElement {
     return 0;
   }
   _fitWidth(text) {
-    if (text === this._lastText) return;
-    this._lastText = text;
+    const readout = Math.ceil(this._readout.getBoundingClientRect().width);
+    const key = `${text}|${readout}`;
+    if (key === this._lastText) return;
+    this._lastText = key;
     this._measurer.textContent = text;
     // The pill is 172px for the whole normal flow; it grows only when a text
-    // (a long error) genuinely needs more room.
-    const needed = 28 + 34.5 + 11 + Math.ceil(this._measurer.getBoundingClientRect().width) + 2;
+    // (a long error) or the readout (the language tag beside the time) needs more room.
+    // Padding, grille, gap, label, then the readout and its gap when shown.
+    const readoutSpace = readout > 0 ? 11 + readout : 0;
+    const needed = 28 + 34.5 + 11 + Math.ceil(this._measurer.getBoundingClientRect().width) + 2 + readoutSpace;
     this._pill.style.width = `${Math.max(172, needed)}px`;
   }
   _frame(now) {
@@ -331,6 +365,7 @@ export class DkPill extends LitElement {
       this._label.textContent = 'Transcription failed';
       this._label.classList.add('status');
       this._time.style.display = 'none';
+      this._lang.style.display = 'none';
       this._fitWidth(this._label.textContent);
       return;
     }
@@ -338,6 +373,7 @@ export class DkPill extends LitElement {
       this._label.textContent = '';
       this._label.classList.remove('status');
       this._time.style.display = 'block';
+      this._lang.style.display = '';
       const secs = Math.floor((now - this.phaseSince) / 1000);
       this._time.textContent = `${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, '0')}`;
       this._fitWidth('');
@@ -346,6 +382,7 @@ export class DkPill extends LitElement {
         this.phase === 'transcribing' ? 'Transcribing' : this.phase === 'polishing' ? 'Polishing' : '';
       this._label.classList.add('status');
       this._time.style.display = 'none';
+      this._lang.style.display = 'none';
       this._fitWidth(this._label.textContent);
     }
   }

@@ -109,7 +109,7 @@ components:
     padding: 13px 14px
     rounded: "{rounded.lg}"
     hoverBackground: "{surface-raised}"
-    spine: 40px muted tabular time column; body 15 text, 2-line clamp; 28px ghost action right
+    spine: 40px muted tabular time column, the row's language tag under the time (plain, not a control); body 15 text, 2-line clamp; 28px ghost action right
   status-card:                 # structured state display (daemon); never raw text lines
     backgroundColor: "{surface}"
     borderColor: "{outline} @ 13%"
@@ -122,6 +122,7 @@ components:
     backgroundColor: "{surface} @ 91%"
     borderColor: "{outline} @ 13%"
     meter: the mark's grille extended to 5x3 dots  # red rides the voice; white scan transcribing; magenta twinkle polishing
+    language-switch: on a language switch the tag's new code rises in, no text
   menubar-popover:
     width: 288px               # height fits content, anchored below the status item
     padding: 6px
@@ -157,6 +158,13 @@ components:
     row: 16px radio, 15px medium name, 13px muted description saying what you do and what happens
     selected: "{surface-raised}" row, "{accent}" radio
     inline-key: 20px keycap inside the description, "{background}" ground on the selected row
+  switch-language-row:         # General, under Hotkey behavior; shown only with 2+ languages
+    control: the Hotkey keycap capture
+    help: "Press while dictating to redo it in your next language."
+  history-rerun:
+    trigger: the rerun icon opens a menu, one "Rerun in <Language>" item per configured language
+    used: the dictation's own language carries a faint trailing "used"; none when it was not recorded
+    card-caption: the rerun's language tag, then its model names
   disclosure-list:
     container: bordered "{surface}" card with 1px "{outline}" row dividers
     row-header: title, optional tag, mono summary, optional small action, trailing chevron

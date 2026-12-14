@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <title>Diktafon Settings mock</title>
-<script type="module" src="./settings.js?v=15"></script>
+<script type="module" src="./settings.js?v=17"></script>
 <style>
   @font-face { font-family: "Chakra Petch"; src: url("../../crates/diktafon/assets/fonts/ChakraPetch-SemiBold.ttf"); font-weight: 600; }
   :root {
@@ -166,6 +166,7 @@
 <body>
 
   <!-- General -->
+  <dk-caption>Switch language shows only with two or more languages. While dictating it moves to the next language and replays what you said so far.</dk-caption>
   <dk-settings-window section="general">
     <div>
       <dk-control-row label="Hotkey" help="Click the keys to record a new hotkey.">
@@ -183,6 +184,9 @@
         </dk-option>
       </dk-option-list>
     </div>
+    <dk-control-row label="Switch language" help="Press while dictating to redo it in your next language.">
+      <div class="keycaps"><span class="key">⌥</span><span class="key">Tab</span></div>
+    </dk-control-row>
     <dk-control-row label="Microphone" help="Follows System Settings unless you pick one.">
       <dk-select compact value="System default"></dk-select>
     </dk-control-row>
@@ -357,8 +361,19 @@
   </dk-settings-window>
 
   <!-- History -->
+  <dk-caption><b>1.</b> Live: every dictation is tagged with its language. Click rerun on the top row to pick the language it should have been.</dk-caption>
   <dk-settings-window section="history">
     <dk-history></dk-history>
+  </dk-settings-window>
+
+  <dk-caption><b>2.</b> Frozen: the rerun menu marks the language that was used, so the other one is the obvious pick.</dk-caption>
+  <dk-settings-window section="history">
+    <dk-history scenario="menu"></dk-history>
+  </dk-settings-window>
+
+  <dk-caption><b>3.</b> Frozen: the rerun landed in Croatian. Its card names the language and the models it went through.</dk-caption>
+  <dk-settings-window section="history">
+    <dk-history scenario="rerun"></dk-history>
   </dk-settings-window>
 
 </body>
