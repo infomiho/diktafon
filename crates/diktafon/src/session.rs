@@ -4,7 +4,7 @@
 //! daemon, cues, pasting, timings, and the phase events the UI mirrors — is
 //! decided here, so the lifecycle can be read in one place.
 
-use crate::capture::{AutoLanguageGate, ChunkRouter, Recorder, Session};
+use crate::capture::{AutoLanguageGate, ChunkRouter, Lock, Recorder, Session};
 use crate::config::{HOLD_THRESHOLD, HotkeyBehavior, SessionSettings, language_name};
 use crate::dictation::PhaseEvent;
 use crate::downloads::{DownloadState, ModelDownloads};
@@ -110,6 +110,7 @@ struct Live {
     /// Set when auto-detect heard a language whose models are not on disk:
     /// the reason to show, for a session the daemon was never told about.
     rejection: Arc<Mutex<Option<String>>>,
+    switcher: LanguageSwitcher,
 }
 
 impl Live {
@@ -282,6 +283,13 @@ impl Dictations {
         };
         let recording_name = recording.as_deref().unwrap_or_default().to_owned();
         let rejection = Arc::new(Mutex::new(None));
+        let switcher = LanguageSwitcher {
+            settings: self.settings.clone(),
+            models: self.daemon.models.clone(),
+            phases: self.phases.clone(),
+            downloads: self.downloads.clone(),
+            recording: recording_name.clone(),
+        };
         let router = if auto_mode {
             LanguageIdentifier::warm_in_background(self.slid.clone());
             let slid = self.slid.clone();
@@ -291,7 +299,7 @@ impl Dictations {
             let rec_name = recording_name.clone();
             let downloads = self.downloads.clone();
             let rejection = rejection.clone();
-            ChunkRouter::Auto(AutoLanguageGate::new(
+            ChunkRouter::auto(AutoLanguageGate::new(
                 self.daemon.chunk_tx.clone(),
                 move |audio| {
                     let scores = score_speech(&slid, audio, &configured);
@@ -302,9 +310,9 @@ impl Dictations {
                     }
                     if let Some(reason) = unready_language(&detected, &settings, &downloads) {
                         *rejection.lock().unwrap() = Some(reason);
-                        return None;
+                        return Lock::Reject { language: detected };
                     }
-                    Some(apply_locked_language(
+                    Lock::Start(apply_locked_language(
                         &detected, &rec_name, &settings, &models, &phases, true,
                     ))
                 },
@@ -313,8 +321,7 @@ impl Dictations {
             // The daemon stamps this name into the history entry; the matching WAV
             // is written at release. Empty when retention is off.
             config.recording = recording_name;
-            let _ = self.daemon.chunk_tx.send(Msg::Start(config));
-            ChunkRouter::Direct(self.daemon.chunk_tx.clone())
+            ChunkRouter::direct(self.daemon.chunk_tx.clone(), config)
         };
         let session =
             match self
@@ -376,8 +383,21 @@ impl Dictations {
             muted,
             recording,
             rejection,
+            switcher,
         });
         self.emit(PhaseEvent::RecordingStarted);
+    }
+
+    /// Move the dictation in flight to the next configured language: its
+    /// daemon session restarts in that language and hears everything said
+    /// so far. Does nothing without a dictation or a second language.
+    pub fn switch_language(&mut self) {
+        let Some(live) = self.live.as_ref() else {
+            return;
+        };
+        let switcher = live.switcher.clone();
+        live.session
+            .restart(move |current| switcher.switch_from(current));
     }
 
     /// Stop recording, wait for the transcript, and paste it.
@@ -401,8 +421,10 @@ impl Dictations {
             eprintln!("retaining the recording failed: {e:#}");
         }
         // A rejected session never reached the daemon, so no result is owed.
+        // A language switch after the rejection revives it.
         let rejected = live.rejection.lock().unwrap().take();
-        if let Some(reason) = rejected {
+        if !captured.reached_daemon {
+            let reason = rejected.unwrap_or_else(|| "Recording failed".into());
             eprintln!("{reason}");
             self.play(sounds::Cue::Error);
             self.ended(Some(reason), false);
@@ -502,6 +524,10 @@ impl Dictations {
     }
 
     fn ended(&self, error: Option<String>, cancelled: bool) {
+        // A switch in pinned mode left the daemon on another language's
+        // models; the next dictation starts in the pinned one.
+        let models = self.settings.lock().unwrap().models();
+        self.daemon.models.set(models);
         self.emit(PhaseEvent::SessionEnded { error, cancelled });
     }
 }
@@ -581,21 +607,84 @@ fn apply_locked_language(
     phases: &futures::channel::mpsc::UnboundedSender<PhaseEvent>,
     persist: bool,
 ) -> SessionConfig {
-    let (mut config, locked_models) = {
+    let config = adopt_language(locked_lang, recording, settings, models, persist);
+    let _ = phases.unbounded_send(PhaseEvent::LanguageLocked(config.language.clone()));
+    config
+}
+
+/// Point the daemon at `lang`'s models and return the session settings to
+/// dictate in it. In auto mode the language also becomes the remembered one
+/// for the next dictation.
+fn adopt_language(
+    lang: &str,
+    recording: &str,
+    settings: &Arc<Mutex<SessionSettings>>,
+    models: &ModelSelectionControl,
+    persist: bool,
+) -> SessionConfig {
+    let (mut config, adopted_models) = {
         let mut guard = settings.lock().unwrap();
-        let changed = guard.record_detected_language(locked_lang);
+        let changed = guard.record_detected_language(lang);
         if changed
             && persist
             && let Err(e) = guard.save()
         {
             eprintln!("saving detected language failed: {e:#}");
         }
-        (guard.session(), guard.models())
+        let profile = guard
+            .profile(lang)
+            .cloned()
+            .unwrap_or_else(|| guard.active_profile());
+        (
+            guard.session_for(&profile),
+            SessionSettings::models_for(profile),
+        )
     };
     config.recording = recording.to_owned();
-    models.set(locked_models);
-    let _ = phases.unbounded_send(PhaseEvent::LanguageLocked(config.language.clone()));
+    models.set(adopted_models);
     config
+}
+
+/// Moves a dictation in flight to another language. Runs on the capture
+/// thread, inside the router's restart, so the language it moves from is
+/// the one the daemon session actually runs in.
+#[derive(Clone)]
+struct LanguageSwitcher {
+    settings: Arc<Mutex<SessionSettings>>,
+    models: ModelSelectionControl,
+    phases: futures::channel::mpsc::UnboundedSender<PhaseEvent>,
+    downloads: ModelDownloads,
+    recording: String,
+}
+
+impl LanguageSwitcher {
+    /// Settings for the language after `current`, or after the one the
+    /// dictation would fall back to when nothing locked yet.
+    fn switch_from(&self, current: Option<&str>) -> Option<SessionConfig> {
+        let next = {
+            let settings = self.settings.lock().unwrap();
+            let current = current.map_or_else(|| settings.active_profile().language, str::to_owned);
+            settings.next_language(&current)?
+        };
+        self.switch_to(&next)
+    }
+
+    /// Settings for continuing in `target`, announced to the pill. A
+    /// language whose models are not on disk keeps the current session and
+    /// says why instead.
+    fn switch_to(&self, target: &str) -> Option<SessionConfig> {
+        if let Some(reason) = unready_language(target, &self.settings, &self.downloads) {
+            eprintln!("not switching to {target}: {reason}");
+            let _ = self.phases.unbounded_send(PhaseEvent::Notice(reason));
+            return None;
+        }
+        println!("switched language: {target}");
+        let config = adopt_language(target, &self.recording, &self.settings, &self.models, true);
+        let _ = self
+            .phases
+            .unbounded_send(PhaseEvent::LanguageSwitched(config.language.clone()));
+        Some(config)
+    }
 }
 
 /// Speech time only: the wait for the microphone belongs to arming, not to
@@ -763,6 +852,86 @@ mod tests {
 
         let event = phase_rx.try_recv().unwrap();
         assert!(matches!(event, PhaseEvent::LanguageLocked(lang) if lang == "hr"));
+    }
+
+    fn switcher_for(
+        settings: SessionSettings,
+    ) -> (
+        LanguageSwitcher,
+        futures::channel::mpsc::UnboundedReceiver<PhaseEvent>,
+    ) {
+        let models = ModelSelectionControl::new(settings.models());
+        let (phases, phase_rx) = futures::channel::mpsc::unbounded();
+        let downloads = ModelDownloads::spawn(None, models.clone(), || {});
+        let switcher = LanguageSwitcher {
+            settings: Arc::new(Mutex::new(settings)),
+            models,
+            phases,
+            downloads,
+            recording: "clip.wav".into(),
+        };
+        (switcher, phase_rx)
+    }
+
+    #[test]
+    fn a_switch_moves_to_the_next_language_and_its_models() {
+        let mut settings = SessionSettings::default();
+        settings.add_language("hr");
+        settings.set_active_language("en");
+        let (switcher, mut phase_rx) = switcher_for(settings);
+
+        let config = switcher.switch_from(Some("en")).unwrap();
+        assert_eq!(config.language, "hr");
+        assert_eq!(config.recording, "clip.wav");
+        assert_eq!(
+            switcher.models.get().transcription,
+            diktafon_protocol::CROATIAN_TRANSCRIPTION_MODEL
+        );
+        // Pinned mode keeps its pin: the switch corrects this dictation only.
+        assert_eq!(switcher.settings.lock().unwrap().active_language, "en");
+        let event = phase_rx.try_recv().unwrap();
+        assert!(matches!(event, PhaseEvent::LanguageSwitched(lang) if lang == "hr"));
+
+        // Before anything locked, the cycle starts from the fallback.
+        assert_eq!(switcher.switch_from(None).unwrap().language, "hr");
+    }
+
+    #[test]
+    fn a_switch_after_a_rejected_detection_moves_past_the_rejected_language() {
+        let mut settings = SessionSettings::default();
+        settings.add_language("hr");
+        assert!(settings.is_auto_detect_active());
+        assert_eq!(settings.active_profile().language, "en");
+        let (switcher, _phase_rx) = switcher_for(settings);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let gate = AutoLanguageGate::new(tx, |_| Lock::Reject {
+            language: "hr".into(),
+        });
+        let mut router = ChunkRouter::auto(gate);
+        let frame = vec![0.1f32; 480];
+        for _ in 0..crate::capture::MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
+            router.on_frame(&frame, true);
+        }
+        router.restart(Box::new(move |current| switcher.switch_from(current)));
+        let started: Vec<String> = rx
+            .try_iter()
+            .filter_map(|msg| match msg {
+                Msg::Start(config) => Some(config.language),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            started,
+            ["en"],
+            "the switch revives the dictation in English"
+        );
+    }
+
+    #[test]
+    fn a_single_language_has_nowhere_to_switch() {
+        let (switcher, mut phase_rx) = switcher_for(SessionSettings::default());
+        assert!(switcher.switch_from(Some("en")).is_none());
+        assert!(phase_rx.try_recv().is_err());
     }
 
     #[test]

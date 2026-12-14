@@ -15,49 +15,130 @@ pub const MID_SPEECH_TRIGGER_SAMPLES: usize = (TARGET_RATE as usize * 28) / 10;
 
 /// Routes captured chunks to the daemon either directly (pinned language) or
 /// through an [`AutoLanguageGate`] that buffers until the spoken language locks.
-pub enum ChunkRouter {
-    Direct(mpsc::Sender<Msg>),
+/// Every routed piece is kept, so a restart can replay the dictation so far
+/// into a new daemon session.
+pub struct ChunkRouter {
+    route: Route,
+    chunk_tx: mpsc::Sender<Msg>,
+    routed: Vec<Vec<f32>>,
+}
+
+enum Route {
+    /// Streaming into a daemon session in `language`.
+    Direct {
+        language: String,
+    },
     Auto(AutoLanguageGate),
 }
 
+/// Settings for a restarted session, computed on the capture thread from the
+/// language the current one runs in (`None` before auto-detect locked).
+/// `None` keeps the current session.
+pub type RestartCallback = Box<dyn FnOnce(Option<&str>) -> Option<SessionConfig> + Send>;
+
 impl ChunkRouter {
-    fn on_frame(&mut self, frame: &[f32], in_speech: bool) {
-        if let ChunkRouter::Auto(gate) = self {
+    /// Start the daemon session at once, for a language known up front.
+    pub fn direct(chunk_tx: mpsc::Sender<Msg>, config: SessionConfig) -> Self {
+        let language = config.language.clone();
+        let _ = chunk_tx.send(Msg::Start(config));
+        Self {
+            route: Route::Direct { language },
+            chunk_tx,
+            routed: Vec::new(),
+        }
+    }
+
+    pub fn auto(gate: AutoLanguageGate) -> Self {
+        Self {
+            chunk_tx: gate.chunk_tx.clone(),
+            route: Route::Auto(gate),
+            routed: Vec::new(),
+        }
+    }
+
+    pub(crate) fn on_frame(&mut self, frame: &[f32], in_speech: bool) {
+        if let Route::Auto(gate) = &mut self.route {
             gate.on_frame(frame, in_speech);
         }
     }
 
     fn push_chunk(&mut self, piece: Vec<f32>) {
-        match self {
-            ChunkRouter::Direct(tx) => {
-                let _ = tx.send(Msg::Chunk(piece));
+        self.routed.push(piece.clone());
+        match &mut self.route {
+            Route::Direct { .. } => {
+                let _ = self.chunk_tx.send(Msg::Chunk(piece));
             }
-            ChunkRouter::Auto(gate) => gate.push_chunk(piece),
+            Route::Auto(gate) => gate.push_chunk(piece),
         }
     }
 
     fn finish(&mut self) {
-        match self {
-            ChunkRouter::Direct(tx) => {
-                let _ = tx.send(Msg::Flush);
+        match &mut self.route {
+            Route::Direct { .. } => {
+                let _ = self.chunk_tx.send(Msg::Flush);
             }
-            ChunkRouter::Auto(gate) => gate.finish(),
+            Route::Auto(gate) => gate.finish(),
         }
     }
 
     fn cancel(&mut self) {
-        match self {
-            ChunkRouter::Direct(tx) => {
-                let _ = tx.send(Msg::Cancel);
+        match &mut self.route {
+            Route::Direct { .. } => {
+                let _ = self.chunk_tx.send(Msg::Cancel);
             }
-            ChunkRouter::Auto(gate) => gate.cancel(),
+            Route::Auto(gate) => gate.cancel(),
         }
+    }
+
+    /// The language the dictation is in: its daemon session's, or the one
+    /// auto-detect settled on and turned down. `None` before detection.
+    fn language(&self) -> Option<&str> {
+        match &self.route {
+            Route::Direct { language } => Some(language),
+            Route::Auto(gate) => gate.detected_language.as_deref(),
+        }
+    }
+
+    /// Whether the daemon holds a session for this dictation, so a result
+    /// (or a Cancel) is owed.
+    fn has_daemon_session(&self) -> bool {
+        match &self.route {
+            Route::Direct { .. } => true,
+            Route::Auto(gate) => gate.is_locked() && !gate.rejected,
+        }
+    }
+
+    /// Abandon the daemon session and start over under the settings
+    /// `restart` picks, replaying every piece routed so far. Audio still
+    /// held by the chunker follows into the new session as usual.
+    pub(crate) fn restart(&mut self, restart: RestartCallback) {
+        let Some(config) = restart(self.language()) else {
+            return;
+        };
+        if self.has_daemon_session() {
+            let _ = self.chunk_tx.send(Msg::Cancel);
+        }
+        let language = config.language.clone();
+        let _ = self.chunk_tx.send(Msg::Start(config));
+        for piece in &self.routed {
+            let _ = self.chunk_tx.send(Msg::Chunk(piece.clone()));
+        }
+        self.route = Route::Direct { language };
     }
 }
 
-/// Decides the session once the language is known. `None` rejects it: the
-/// language cannot be dictated right now, so nothing is sent to the daemon.
-type LockCallback = Box<dyn FnOnce(&[f32]) -> Option<SessionConfig> + Send>;
+/// How auto-detect settles a dictation once it knows the language.
+pub enum Lock {
+    Start(SessionConfig),
+    /// `language` cannot be dictated right now, so nothing is sent to the
+    /// daemon.
+    Reject {
+        language: String,
+    },
+}
+
+/// Decides the session once the language is known.
+type LockCallback = Box<dyn FnOnce(&[f32]) -> Lock + Send>;
 
 /// Buffers daemon start and any early chunks in Auto mode until enough speech
 /// has arrived to run language identification once, or until the session ends.
@@ -70,12 +151,15 @@ pub struct AutoLanguageGate {
     /// The lock callback turned the session down. The daemon never heard of
     /// it, so there is nothing to flush or cancel.
     rejected: bool,
+    /// The language detection settled on, whether the session started in
+    /// it or was turned down.
+    detected_language: Option<String>,
 }
 
 impl AutoLanguageGate {
     pub fn new(
         chunk_tx: mpsc::Sender<Msg>,
-        on_lock: impl FnOnce(&[f32]) -> Option<SessionConfig> + Send + 'static,
+        on_lock: impl FnOnce(&[f32]) -> Lock + Send + 'static,
     ) -> Self {
         Self {
             chunk_tx,
@@ -84,6 +168,7 @@ impl AutoLanguageGate {
             pending_chunks: Vec::new(),
             on_lock: Some(Box::new(on_lock)),
             rejected: false,
+            detected_language: None,
         }
     }
 
@@ -141,14 +226,19 @@ impl AutoLanguageGate {
         } else {
             &self.raw_fallback
         };
-        let config = on_lock(audio);
+        let lock = on_lock(audio);
         self.speech_audio = Vec::new();
         self.raw_fallback = Vec::new();
-        let Some(config) = config else {
-            self.rejected = true;
-            self.pending_chunks = Vec::new();
-            return;
+        let config = match lock {
+            Lock::Start(config) => config,
+            Lock::Reject { language } => {
+                self.detected_language = Some(language);
+                self.rejected = true;
+                self.pending_chunks = Vec::new();
+                return;
+            }
         };
+        self.detected_language = Some(config.language.clone());
         let _ = self.chunk_tx.send(Msg::Start(config));
         for piece in self.pending_chunks.drain(..) {
             let _ = self.chunk_tx.send(Msg::Chunk(piece));
@@ -263,6 +353,15 @@ pub struct Captured {
     /// VAD, so it includes the silences chunking dropped. Empty if the monitor
     /// could not be joined. Used to retain the recording.
     pub samples: Vec<f32>,
+    /// Whether the daemon was given a session, so a result is owed. False
+    /// when auto-detect turned the dictation down and no restart revived it.
+    pub reached_daemon: bool,
+}
+
+/// What the monitor thread hands back when the session ends.
+struct MonitorEnd {
+    samples: Vec<f32>,
+    reached_daemon: bool,
 }
 
 pub struct Session {
@@ -271,8 +370,9 @@ pub struct Session {
     cancelled: Arc<AtomicBool>,
     /// Set by the monitor once any sample is not exactly zero.
     heard: Arc<AtomicBool>,
-    monitor: JoinHandle<Vec<f32>>,
+    monitor: JoinHandle<MonitorEnd>,
     live_rx: mpsc::Receiver<()>,
+    restarts: mpsc::Sender<RestartCallback>,
 }
 
 /// One-shot fired from the first audio callback of a session.
@@ -395,6 +495,7 @@ impl Recorder {
         let stop = Arc::new(AtomicBool::new(false));
         let cancelled = Arc::new(AtomicBool::new(false));
         let heard = Arc::new(AtomicBool::new(false));
+        let (restarts, restart_rx) = mpsc::channel::<RestartCallback>();
         *self.levels.lock().unwrap() = [0.0; LEVEL_BAR_COUNT];
         let monitor = thread::spawn({
             let buffer = buffer.clone();
@@ -411,6 +512,9 @@ impl Recorder {
                 loop {
                     thread::sleep(MONITOR_TICK);
                     let done = stop.load(Ordering::Acquire);
+                    for restart in restart_rx.try_iter() {
+                        router.restart(restart);
+                    }
                     let fresh = resampler.drain(&buffer.lock().unwrap());
                     if !heard.load(Ordering::Relaxed) && fresh.iter().any(|sample| *sample != 0.0) {
                         heard.store(true, Ordering::Relaxed);
@@ -454,7 +558,10 @@ impl Recorder {
                         break;
                     }
                 }
-                session_audio
+                MonitorEnd {
+                    samples: session_audio,
+                    reached_daemon: router.has_daemon_session(),
+                }
             }
         });
 
@@ -465,6 +572,7 @@ impl Recorder {
             heard,
             monitor,
             live_rx,
+            restarts,
         })
     }
 
@@ -559,13 +667,26 @@ impl Session {
         // `cancelled` store made by `cancel()` before this.
         self.stop.store(true, Ordering::Release);
         // A panicked monitor yields no samples; retention then skips the clip.
-        let samples = self.monitor.join().unwrap_or_default();
+        let end = self.monitor.join().unwrap_or(MonitorEnd {
+            samples: Vec::new(),
+            reached_daemon: false,
+        });
         Captured {
             // Relaxed is enough: the join above establishes happens-before
             // with every store the monitor made.
             heard_audio: self.heard.load(Ordering::Relaxed),
-            samples,
+            samples: end.samples,
+            reached_daemon: end.reached_daemon,
         }
+    }
+
+    /// Restart the dictation's daemon session under the settings `restart`
+    /// picks on the capture thread, replaying what was said so far.
+    pub fn restart(
+        &self,
+        restart: impl FnOnce(Option<&str>) -> Option<SessionConfig> + Send + 'static,
+    ) {
+        let _ = self.restarts.send(Box::new(restart));
     }
 
     /// End the session discarding everything captured; no result will follow.
@@ -1139,6 +1260,30 @@ mod silero_tests {
             .collect()
     }
 
+    fn speaking(language: &str) -> SessionConfig {
+        SessionConfig {
+            language: language.into(),
+            ..SessionConfig::default()
+        }
+    }
+
+    fn restart_into(language: &'static str) -> RestartCallback {
+        Box::new(move |_| Some(speaking(language)))
+    }
+
+    /// Each message as a short word, chunks by their first sample.
+    fn transcript(rx: &mpsc::Receiver<Msg>) -> Vec<String> {
+        rx.try_iter()
+            .map(|msg| match msg {
+                Msg::Start(config) => format!("start {}", config.language),
+                Msg::Chunk(chunk) => format!("chunk {}", chunk[0]),
+                Msg::Flush => "flush".into(),
+                Msg::Cancel => "cancel".into(),
+                Msg::Reprocess(_) => "reprocess".into(),
+            })
+            .collect()
+    }
+
     #[test]
     #[ignore = "loads the real Silero model and local evaluation audio, run alone"]
     fn repeated_vad_sessions_release_memory() {
@@ -1237,10 +1382,7 @@ mod silero_tests {
         let mut gate = AutoLanguageGate::new(tx, move |audio| {
             count_ref.fetch_add(1, Ordering::Relaxed);
             assert!(audio.len() >= MID_SPEECH_TRIGGER_SAMPLES);
-            Some(SessionConfig {
-                language: "hr".into(),
-                ..SessionConfig::default()
-            })
+            Lock::Start(speaking("hr"))
         });
 
         let frame = vec![0.1f32; 480];
@@ -1283,10 +1425,7 @@ mod silero_tests {
         let (tx, rx) = mpsc::channel();
         let mut gate = AutoLanguageGate::new(tx, |audio| {
             assert_eq!(audio.len(), 480 * 10);
-            Some(SessionConfig {
-                language: "en".into(),
-                ..SessionConfig::default()
-            })
+            Lock::Start(speaking("en"))
         });
 
         let frame = vec![0.1f32; 480];
@@ -1313,7 +1452,7 @@ mod silero_tests {
         assert!(rx1.try_recv().is_err());
 
         let (tx2, rx2) = mpsc::channel();
-        let mut gate2 = AutoLanguageGate::new(tx2, |_| Some(SessionConfig::default()));
+        let mut gate2 = AutoLanguageGate::new(tx2, |_| Lock::Start(SessionConfig::default()));
         let frame = vec![0.1f32; 480];
         for _ in 0..MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
             gate2.on_frame(&frame, true);
@@ -1326,9 +1465,106 @@ mod silero_tests {
     }
 
     #[test]
+    fn a_restart_cancels_the_session_and_replays_what_was_said() {
+        let (tx, rx) = mpsc::channel();
+        let mut router = ChunkRouter::direct(tx, speaking("en"));
+        router.push_chunk(vec![0.25; 4]);
+        router.push_chunk(vec![0.5; 4]);
+        let (seen_tx, seen) = mpsc::channel();
+        router.restart(Box::new(move |current| {
+            seen_tx.send(current.map(str::to_owned)).unwrap();
+            Some(speaking("hr"))
+        }));
+        assert_eq!(
+            seen.recv().unwrap().as_deref(),
+            Some("en"),
+            "the restart sees the language it leaves"
+        );
+        router.push_chunk(vec![0.75; 4]);
+        router.finish();
+        assert_eq!(
+            transcript(&rx),
+            [
+                "start en",
+                "chunk 0.25",
+                "chunk 0.5",
+                "cancel",
+                "start hr",
+                "chunk 0.25",
+                "chunk 0.5",
+                "chunk 0.75",
+                "flush"
+            ]
+        );
+        assert_eq!(router.language(), Some("hr"));
+    }
+
+    #[test]
+    fn a_declined_restart_keeps_the_session() {
+        let (tx, rx) = mpsc::channel();
+        let mut router = ChunkRouter::direct(tx, speaking("en"));
+        router.push_chunk(vec![0.25; 4]);
+        router.restart(Box::new(|_| None));
+        router.finish();
+        assert_eq!(transcript(&rx), ["start en", "chunk 0.25", "flush"]);
+    }
+
+    #[test]
+    fn a_restart_before_the_auto_lock_skips_detection() {
+        let (tx, rx) = mpsc::channel();
+        let gate = AutoLanguageGate::new(tx, |_| panic!("detection must not run after a switch"));
+        let mut router = ChunkRouter::auto(gate);
+        router.push_chunk(vec![0.25; 4]);
+        assert!(!router.has_daemon_session());
+        let (seen_tx, seen) = mpsc::channel();
+        router.restart(Box::new(move |current| {
+            seen_tx.send(current.map(str::to_owned)).unwrap();
+            Some(speaking("hr"))
+        }));
+        assert_eq!(seen.recv().unwrap(), None, "nothing locked yet");
+        let frame = vec![0.1f32; 480];
+        for _ in 0..MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
+            router.on_frame(&frame, true);
+        }
+        router.finish();
+        assert_eq!(transcript(&rx), ["start hr", "chunk 0.25", "flush"]);
+    }
+
+    #[test]
+    fn a_restart_revives_a_rejected_session_with_all_of_its_audio() {
+        let (tx, rx) = mpsc::channel();
+        let rejecting = |_: &[f32]| Lock::Reject {
+            language: "hr".into(),
+        };
+        let mut router = ChunkRouter::auto(AutoLanguageGate::new(tx, rejecting));
+        router.on_frame(&vec![0.1f32; 480], true);
+        router.push_chunk(vec![0.25; 4]);
+        if let Route::Auto(gate) = &mut router.route {
+            gate.lock_now();
+        }
+        router.push_chunk(vec![0.5; 4]);
+        assert!(!router.has_daemon_session());
+        assert_eq!(
+            router.language(),
+            Some("hr"),
+            "the rejected language is kept"
+        );
+        router.restart(restart_into("en"));
+        assert!(router.has_daemon_session());
+        router.cancel();
+        assert_eq!(
+            transcript(&rx),
+            ["start en", "chunk 0.25", "chunk 0.5", "cancel"],
+            "no cancel for the session the daemon never had"
+        );
+    }
+
+    #[test]
     fn auto_gate_sends_nothing_for_a_rejected_session() {
         let (tx, rx) = mpsc::channel();
-        let mut gate = AutoLanguageGate::new(tx, |_| None);
+        let mut gate = AutoLanguageGate::new(tx, |_| Lock::Reject {
+            language: "hr".into(),
+        });
         gate.on_frame(&vec![0.1f32; 480], true);
         gate.push_chunk(vec![0.5f32; 800]);
         gate.finish();

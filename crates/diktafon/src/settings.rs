@@ -381,6 +381,18 @@ struct Rerun {
     polishing_model: Option<String>,
 }
 
+/// Whether the stored chord `stored` is `hotkey`.
+fn is_chord(stored: &str, hotkey: global_hotkey::hotkey::HotKey) -> bool {
+    crate::config::parse_hotkey(stored).is_some_and(|parsed| parsed.id() == hotkey.id())
+}
+
+/// Which chord a hotkey capture control records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HotkeyTarget {
+    Dictate,
+    SwitchLanguage,
+}
+
 /// One entry of a History row's rerun menu.
 #[derive(Debug, PartialEq)]
 struct RerunChoice {
@@ -517,9 +529,12 @@ pub struct SettingsWindow {
     /// The dictation chord, in global-hotkey syntax.
     hotkey: String,
     hotkey_behavior: HotkeyBehavior,
-    /// True while the hotkey control waits for the user to press a new chord.
-    capturing_hotkey: bool,
+    /// The chord that moves a dictation to the next language.
+    switch_language_hotkey: String,
+    /// The chord control waiting for the user to press a new chord, if any.
+    capturing: Option<HotkeyTarget>,
     hotkey_focus: gpui::FocusHandle,
+    switch_hotkey_focus: gpui::FocusHandle,
     /// Cached at open: reading it does file IO and must not run per render.
     daemon_status: DaemonStatus,
     /// Polled while the Advanced pane shows; the sheet reads it per render.
@@ -635,17 +650,22 @@ impl SettingsWindow {
         let permissions_focus = cx.focus_handle();
 
         let hotkey_focus = cx.focus_handle();
-        cx.on_focus_out(&hotkey_focus, window, |view, _, _, cx| {
-            if view.capturing_hotkey {
-                view.capturing_hotkey = false;
-                cx.global::<crate::AppServices>().hotkey.resume();
-                cx.notify();
-            }
-        })
-        .detach();
+        let switch_hotkey_focus = cx.focus_handle();
+        for (focus, target) in [
+            (&hotkey_focus, HotkeyTarget::Dictate),
+            (&switch_hotkey_focus, HotkeyTarget::SwitchLanguage),
+        ] {
+            cx.on_focus_out(focus, window, move |view, _, _, cx| {
+                if view.capturing == Some(target) {
+                    view.end_capture(cx);
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         // Closing the window mid-capture must not leave the hotkey suspended.
         cx.on_release(|view: &mut Self, cx| {
-            if view.capturing_hotkey {
+            if view.capturing.is_some() {
                 cx.global::<crate::AppServices>().hotkey.resume();
             }
         })
@@ -987,8 +1007,10 @@ impl SettingsWindow {
             retain_recordings: current.retain_recordings,
             hotkey: current.hotkey.clone(),
             hotkey_behavior: current.hotkey_behavior,
-            capturing_hotkey: false,
+            switch_language_hotkey: current.switch_language_hotkey.clone(),
+            capturing: None,
             hotkey_focus,
+            switch_hotkey_focus,
             daemon_status,
             permissions: permissions::Status::read(),
             permissions_sheet_open: false,
@@ -1043,6 +1065,7 @@ impl SettingsWindow {
             retain_recordings: self.retain_recordings,
             hotkey: self.hotkey.clone(),
             hotkey_behavior: self.hotkey_behavior,
+            switch_language_hotkey: self.switch_language_hotkey.clone(),
             input_device: self.selected_microphone(cx),
             transcription_model: shared.transcription_model,
             polishing_model: shared.polishing_model,
@@ -1431,11 +1454,19 @@ impl SettingsWindow {
                     .child(Self::control_row(
                         "Hotkey",
                         "Click the keys to record a new hotkey.",
-                        self.hotkey_control(cx),
+                        self.hotkey_control(HotkeyTarget::Dictate, cx),
                         cx,
                     ))
                     .child(self.hotkey_behavior_options(cx)),
             )
+            .when(self.languages.len() >= 2, |pane| {
+                pane.child(Self::control_row(
+                    "Switch language",
+                    "Press while dictating to redo it in your next language.",
+                    self.hotkey_control(HotkeyTarget::SwitchLanguage, cx),
+                    cx,
+                ))
+            })
             .child(Self::control_row(
                 "Microphone",
                 "Follows System Settings unless you pick one.",
@@ -1634,16 +1665,24 @@ impl SettingsWindow {
         })
     }
 
+    /// Leave capture without a new chord, giving the dictation chord back
+    /// its registration if it was the one being recorded.
+    fn end_capture(&mut self, cx: &mut Context<Self>) {
+        if self.capturing.take().is_some() {
+            cx.global::<crate::AppServices>().hotkey.resume();
+        }
+    }
+
     fn capture_hotkey(
         &mut self,
+        target: HotkeyTarget,
         keystroke: &gpui::Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mods = keystroke.modifiers;
         if keystroke.key == "escape" && !mods.modified() {
-            self.capturing_hotkey = false;
-            cx.global::<crate::AppServices>().hotkey.resume();
+            self.end_capture(cx);
             self.focus_handle.focus(window, cx);
             cx.notify();
             return;
@@ -1682,63 +1721,118 @@ impl SettingsWindow {
         let Some(hotkey) = crate::config::parse_hotkey(&candidate) else {
             return;
         };
-        match cx.global::<crate::AppServices>().hotkey.commit(hotkey) {
-            Ok(()) => {
-                self.hotkey = candidate;
-                self.capturing_hotkey = false;
-                self.save(window, cx);
-                self.focus_handle.focus(window, cx);
-                cx.notify();
-            }
-            Err(e) => eprintln!("hotkey rebind failed: {e:#}"),
+        // The two chords must differ; keep waiting for another.
+        let other = match target {
+            HotkeyTarget::Dictate => &self.switch_language_hotkey,
+            HotkeyTarget::SwitchLanguage => &self.hotkey,
+        };
+        if is_chord(other, hotkey) {
+            return;
         }
+        let services = cx.global::<crate::AppServices>();
+        match target {
+            HotkeyTarget::Dictate => {
+                if let Err(e) = services.hotkey.commit(hotkey) {
+                    eprintln!("hotkey rebind failed: {e:#}");
+                    return;
+                }
+                self.hotkey = candidate;
+            }
+            HotkeyTarget::SwitchLanguage => {
+                services.hotkey.resume();
+                self.switch_language_hotkey = candidate;
+            }
+        }
+        self.capturing = None;
+        self.save(window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
     }
 
-    fn hotkey_control(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let capturing = self.capturing_hotkey;
+    /// Keycaps for `target`'s chord; clicking them records a new one.
+    fn hotkey_control(
+        &self,
+        target: HotkeyTarget,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let capturing = self.capturing == Some(target);
+        let (id, focus, chord) = match target {
+            HotkeyTarget::Dictate => ("hotkey-capture", &self.hotkey_focus, &self.hotkey),
+            HotkeyTarget::SwitchLanguage => (
+                "switch-hotkey-capture",
+                &self.switch_hotkey_focus,
+                &self.switch_language_hotkey,
+            ),
+        };
+        let caps = crate::keymap::hotkey_caps(chord);
+        let prompt = div()
+            .h(px(28.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded_md()
+            .border_1()
+            .border_dashed()
+            .border_color(rgba(theme::HAIRLINE | 0x44))
+            .text_size(px(13.))
+            .text_color(cx.theme().muted_foreground)
+            .child("Press new keys");
         div()
-            .id("hotkey-capture")
-            .track_focus(&self.hotkey_focus)
+            .id(id)
+            .track_focus(focus)
             .rounded_md()
             .when(!capturing, |el| {
-                el.on_click(cx.listener(|view, _, window, cx| {
+                el.on_click(cx.listener(move |view, _, window, cx| {
                     let services = cx.global::<crate::AppServices>();
                     // Unregistering a chord that is currently held would
                     // swallow its release and strand the session.
                     if services.dictation.read(cx).phase != crate::dictation::Phase::Idle {
                         return;
                     }
-                    services.hotkey.suspend();
-                    view.capturing_hotkey = true;
-                    view.hotkey_focus.focus(window, cx);
+                    view.end_capture(cx);
+                    // Suspended for either target: a registered dictation
+                    // chord would be consumed before the capture sees it.
+                    cx.global::<crate::AppServices>().hotkey.suspend();
+                    let focus = match target {
+                        HotkeyTarget::Dictate => &view.hotkey_focus,
+                        HotkeyTarget::SwitchLanguage => &view.switch_hotkey_focus,
+                    };
+                    focus.clone().focus(window, cx);
+                    view.capturing = Some(target);
                     cx.notify();
                 }))
             })
             .when(capturing, |el| {
-                el.on_key_down(cx.listener(|view, event: &gpui::KeyDownEvent, window, cx| {
-                    // The chord is being recorded, not typed: without this a
-                    // captured Cmd+W would also close the window.
-                    cx.stop_propagation();
-                    view.capture_hotkey(&event.keystroke, window, cx);
-                }))
+                el.on_key_down(
+                    cx.listener(move |view, event: &gpui::KeyDownEvent, window, cx| {
+                        // The chord is being recorded, not typed: without this a
+                        // captured Cmd+W would also close the window.
+                        cx.stop_propagation();
+                        view.capture_hotkey(target, &event.keystroke, window, cx);
+                    }),
+                )
             })
-            .child(if capturing {
-                div()
-                    .h(px(28.))
-                    .px(px(10.))
-                    .flex()
-                    .items_center()
-                    .rounded_md()
-                    .border_1()
-                    .border_dashed()
-                    .border_color(rgba(theme::HAIRLINE | 0x44))
-                    .text_size(px(13.))
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Press new keys")
-                    .into_any_element()
-            } else {
-                Self::keycaps(crate::keymap::hotkey_caps(&self.hotkey)).into_any_element()
-            })
+            .child(Self::steady_slot(capturing, prompt, Self::keycaps(caps)))
+    }
+
+    /// Shows one of the two capture states while the other stays laid out at
+    /// zero height, so the slot keeps the wider one's width. Swapping them
+    /// outright resizes the control, which rewraps the description beside it
+    /// and shifts every row below.
+    fn steady_slot(
+        capturing: bool,
+        prompt: impl IntoElement,
+        keycaps: impl IntoElement,
+    ) -> impl IntoElement {
+        let (shown, held) = if capturing {
+            (prompt.into_any_element(), keycaps.into_any_element())
+        } else {
+            (keycaps.into_any_element(), prompt.into_any_element())
+        };
+        v_flex()
+            .items_end()
+            .child(shown)
+            .child(div().h_0().overflow_hidden().child(held))
     }
 
     /// The one form recipe every pane shares, so the kit's field labels
@@ -3355,6 +3449,14 @@ mod tests {
             "Canary 1B Flash"
         );
         assert_eq!(model_short_name("no-such-model"), "no-such-model");
+    }
+
+    #[test]
+    fn a_chord_matches_however_it_was_spelled() {
+        let option_tab = crate::config::parse_hotkey("alt+tab").unwrap();
+        assert!(is_chord("option+Tab", option_tab));
+        assert!(!is_chord("alt+space", option_tab));
+        assert!(!is_chord("garbage", option_tab));
     }
 
     #[test]

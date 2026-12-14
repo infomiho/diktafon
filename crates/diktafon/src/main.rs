@@ -322,9 +322,11 @@ fn main() -> Result<()> {
 
     let (event_tx, event_rx) = mpsc::channel::<TimedHotkeyEvent>();
     let record_id = Arc::new(AtomicU32::new(record_key.id()));
+    let switch_id = Arc::new(AtomicU32::new(0));
     let hotkeys = Hotkeys {
         record: record_id.clone(),
         escape: escape_key.id(),
+        switch_language: switch_id.clone(),
     };
     // Resolved on the main thread (TIS requirement) and refreshed at each
     // session start by the phase observer; the control loop only reads it.
@@ -382,6 +384,12 @@ fn main() -> Result<()> {
             // The Carbon hotkey manager lives on this thread; register Escape
             // only while a session could still be cancelled.
             let mut escape_registered = false;
+            let mut switch_language = SwitchLanguageHotkey {
+                manager: manager.clone(),
+                settings: session_settings.clone(),
+                id: switch_id,
+                registered: None,
+            };
             let mut logged_phase = dictation::Phase::Idle;
             cx.observe(&dictation, move |dictation, cx| {
                 let phase = dictation.read(cx).phase;
@@ -410,6 +418,7 @@ fn main() -> Result<()> {
                         Err(e) => eprintln!("escape hotkey change failed: {e}"),
                     }
                 }
+                switch_language.follow(phase);
             })
             .detach();
             pill::manage(cx, dictation.clone(), levels);
@@ -474,11 +483,56 @@ fn hide_from_dock() {
         .setActivationPolicy(NSApplicationActivationPolicy::Accessory);
 }
 
+/// The language-switch chord, registered (and so swallowed from the
+/// frontmost app) only while a dictation records with two or more
+/// languages. Main thread only, like every Carbon registration.
+struct SwitchLanguageHotkey {
+    manager: std::rc::Rc<GlobalHotKeyManager>,
+    settings: Arc<std::sync::Mutex<config::SessionSettings>>,
+    /// Shared with the control loop; 0 while nothing is registered.
+    id: Arc<AtomicU32>,
+    registered: Option<HotKey>,
+}
+
+impl SwitchLanguageHotkey {
+    fn follow(&mut self, phase: dictation::Phase) {
+        let wanted = (phase == dictation::Phase::Recording)
+            .then(|| self.wanted_chord())
+            .flatten();
+        if wanted == self.registered {
+            return;
+        }
+        if let Some(chord) = self.registered.take() {
+            if let Err(e) = self.manager.unregister(chord) {
+                eprintln!("switch language hotkey change failed: {e}");
+            }
+            self.id.store(0, Ordering::Relaxed);
+        }
+        if let Some(chord) = wanted {
+            match self.manager.register(chord) {
+                Ok(()) => {
+                    self.registered = Some(chord);
+                    self.id.store(chord.id(), Ordering::Relaxed);
+                }
+                Err(e) => eprintln!("switch language hotkey change failed: {e}"),
+            }
+        }
+    }
+
+    /// The chord to listen for now: none with a single language.
+    fn wanted_chord(&self) -> Option<HotKey> {
+        let settings = self.settings.lock().unwrap();
+        (settings.languages.len() >= 2).then(|| settings.switch_language_hotkey())
+    }
+}
+
 /// Hotkey ids as seen in `GlobalHotKeyEvent`s.
 struct Hotkeys {
     /// Repointed by [`HotkeyRebind`] when the user records a new chord.
     record: Arc<AtomicU32>,
     escape: u32,
+    /// Set by [`SwitchLanguageHotkey`] while it is registered.
+    switch_language: Arc<AtomicU32>,
 }
 
 /// A hotkey event stamped when it arrived. The control loop blocks while a
@@ -500,6 +554,12 @@ fn control_loop(
         if event.id == hotkeys.escape {
             if event.state == HotKeyState::Pressed {
                 dictations.cancel();
+            }
+            continue;
+        }
+        if event.id == hotkeys.switch_language.load(Ordering::Relaxed) {
+            if event.state == HotKeyState::Pressed {
+                dictations.switch_language();
             }
             continue;
         }

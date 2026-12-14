@@ -254,6 +254,10 @@ pub struct SessionSettings {
     /// Dictation chord in global-hotkey syntax, e.g. "alt+space".
     pub hotkey: String,
     pub hotkey_behavior: HotkeyBehavior,
+    /// Chord that moves a dictation in flight to the next configured
+    /// language, in global-hotkey syntax. Registered only while recording
+    /// with two or more languages, so it never shadows the key otherwise.
+    pub switch_language_hotkey: String,
     /// Name of the microphone to record from; empty follows the system
     /// default input. A named device that is not connected falls back to
     /// the default until it returns.
@@ -289,6 +293,7 @@ impl Default for SessionSettings {
             retain_recordings: true,
             hotkey: "alt+space".into(),
             hotkey_behavior: HotkeyBehavior::HoldOrPress,
+            switch_language_hotkey: "alt+tab".into(),
             input_device: String::new(),
             transcription_model: DEFAULT_TRANSCRIPTION_MODEL.into(),
             polishing_model: DEFAULT_POLISHING_MODEL.into(),
@@ -443,6 +448,9 @@ impl SessionSettings {
         if parse_hotkey(&settings.hotkey).is_none() {
             settings.hotkey = Self::default().hotkey;
         }
+        if parse_hotkey(&settings.switch_language_hotkey).is_none() {
+            settings.switch_language_hotkey = Self::default().switch_language_hotkey;
+        }
         if settings.apple_prompt == TEMPLATE_DEFAULT_APPLE_PROMPT {
             settings.apple_prompt = DEFAULT_APPLE_PROMPT.into();
         }
@@ -475,6 +483,29 @@ impl SessionSettings {
     /// back to the compile-time default.
     pub fn hotkey(&self) -> HotKey {
         parse_hotkey(&self.hotkey).unwrap_or_else(|| CONFIG.hotkey())
+    }
+
+    /// The language-switch chord, falling back to the default when the
+    /// stored one does not parse.
+    pub fn switch_language_hotkey(&self) -> HotKey {
+        parse_hotkey(&self.switch_language_hotkey)
+            .or_else(|| parse_hotkey(&Self::default().switch_language_hotkey))
+            .expect("the default switch chord parses")
+    }
+
+    /// The language after `current` in profile order, wrapping around.
+    /// `None` with fewer than two languages; an unknown `current` starts
+    /// the cycle at the first one.
+    pub fn next_language(&self, current: &str) -> Option<String> {
+        if self.languages.len() < 2 {
+            return None;
+        }
+        let next = self
+            .languages
+            .iter()
+            .position(|profile| profile.language == current)
+            .map_or(0, |ix| (ix + 1) % self.languages.len());
+        Some(self.languages[next].language.clone())
     }
 
     /// The profile currently used for dictation. When `active_language` is
@@ -970,6 +1001,38 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(settings.hotkey().id(), CONFIG.hotkey().id());
+    }
+
+    #[test]
+    fn the_switch_hotkey_defaults_to_option_tab_and_survives_garbage() {
+        let default = SessionSettings::default();
+        assert_eq!(
+            default.switch_language_hotkey().id(),
+            HotKey::new(Some(Modifiers::ALT), Code::Tab).id()
+        );
+        let garbled = SessionSettings {
+            switch_language_hotkey: "tab".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            garbled.switch_language_hotkey().id(),
+            default.switch_language_hotkey().id()
+        );
+        let old: SessionSettings = serde_json::from_str(r#"{"hotkey":"alt+space"}"#).unwrap();
+        assert_eq!(old.switch_language_hotkey, "alt+tab");
+    }
+
+    #[test]
+    fn the_next_language_cycles_in_profile_order() {
+        let mut settings = SessionSettings::default();
+        assert_eq!(settings.next_language("en"), None, "one language");
+        settings.add_language("hr");
+        assert_eq!(settings.next_language("en").as_deref(), Some("hr"));
+        assert_eq!(settings.next_language("hr").as_deref(), Some("en"));
+        settings.add_language("de");
+        assert_eq!(settings.next_language("hr").as_deref(), Some("de"));
+        assert_eq!(settings.next_language("de").as_deref(), Some("en"));
+        assert_eq!(settings.next_language("fr").as_deref(), Some("en"));
     }
 
     #[test]

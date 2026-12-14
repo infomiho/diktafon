@@ -66,6 +66,10 @@ const EXIT: Duration = Duration::from_millis(330);
 const CONTENT_FADE: Duration = Duration::from_millis(150);
 const LANG_REVEAL: Duration = Duration::from_millis(180);
 const LANG_REVEAL_TRAVEL: f32 = 3.;
+/// The recording time readout, fixed so ticking digits never shift it.
+const TIME_READOUT_W: f32 = 34.;
+/// Between the language tag and the time.
+const READOUT_GAP: f32 = 6.;
 /// Aurora glow floor while recording: the wash never goes fully dark, so
 /// quiet moments read as embers rather than the effect blinking off.
 const AURORA_BASELINE: f32 = 0.22;
@@ -631,28 +635,20 @@ impl Pill {
             .into_any_element()
     }
 
-    /// The chip width fitted to the text it must show; CHIP_MIN covers the
-    /// whole normal flow.
-    fn fit_width(&mut self, text: &str, window: &Window, reduce_motion: bool) -> f32 {
+    /// The chip width fitted to the text it must show beside the readout
+    /// (`readout` wide, 0 when hidden); CHIP_MIN covers the whole normal flow.
+    fn fit_width(&mut self, text: &str, readout: f32, window: &Window, reduce_motion: bool) -> f32 {
         let target = if text.is_empty() {
             CHIP_MIN
         } else {
-            let style = window.text_style();
-            let run = TextRun {
-                len: text.len(),
-                font: style.font(),
-                color: gpui::black(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
+            let width = shaped_width(window, text, window.text_style().font(), 13.);
+            let readout_space = if readout > 0. {
+                CONTENT_GAP + readout
+            } else {
+                0.
             };
-            let width = window
-                .text_system()
-                // shape_line rejects newlines; error text may one day carry
-                // a raw daemon message.
-                .shape_line(text.replace('\n', " ").into(), px(13.), &[run], None)
-                .width;
-            (PAD_X * 2. + GRILLE_W + CONTENT_GAP + f32::from(width) + 2.).clamp(CHIP_MIN, CHIP_MAX)
+            (PAD_X * 2. + GRILLE_W + CONTENT_GAP + width + 2. + readout_space)
+                .clamp(CHIP_MIN, CHIP_MAX)
         };
         if reduce_motion {
             self.chip_width = target;
@@ -661,6 +657,25 @@ impl Pill {
         }
         self.chip_width
     }
+}
+
+/// Width of `text` set in `font` at `size` px.
+fn shaped_width(window: &Window, text: &str, font: gpui::Font, size: f32) -> f32 {
+    let run = TextRun {
+        len: text.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let width = window
+        .text_system()
+        // shape_line rejects newlines; error text may one day carry
+        // a raw daemon message.
+        .shape_line(text.replace('\n', " ").into(), px(size), &[run], None)
+        .width;
+    f32::from(width)
 }
 
 /// `0xRRGGBB00` token to float components.
@@ -697,7 +712,9 @@ fn language_tag_code(locked_language: Option<&str>) -> Option<String> {
     (!code.is_empty()).then(|| code.to_ascii_uppercase())
 }
 
-fn language_tag(code: String, animate: bool, reduce_motion: bool) -> AnyElement {
+/// The language tag; `reveal` replays its rise-in, keyed so each language
+/// switch restarts it.
+fn language_tag(code: String, reveal: Option<u32>, reduce_motion: bool) -> AnyElement {
     let tag = div()
         .flex_none()
         .font_family(theme::FONT_MONO)
@@ -705,11 +722,11 @@ fn language_tag(code: String, animate: bool, reduce_motion: bool) -> AnyElement 
         .text_color(rgba(theme::TEXT_DIM | 0xFF))
         .whitespace_nowrap()
         .child(code);
-    if !animate {
+    let Some(reveal) = reveal else {
         return tag.into_any_element();
-    }
+    };
     tag.with_animation(
-        "lang-tag-reveal",
+        ("lang-tag-reveal", u64::from(reveal)),
         Animation::new(LANG_REVEAL).with_easing(ease_out_quint()),
         move |el, delta| {
             if reduce_motion {
@@ -731,7 +748,7 @@ fn time_readout(since: std::time::Instant) -> AnyElement {
     let secs = since.elapsed().as_secs();
     let text = format!("{}:{:02}", secs / 60, secs % 60);
     div()
-        .w(px(34.))
+        .w(px(TIME_READOUT_W))
         .flex_none()
         .flex()
         .justify_end()
@@ -800,6 +817,8 @@ impl Render for Pill {
         let aurora_bands = (recording && !self.closing).then(|| self.aurora_bands());
         let download = self.dictation.read(cx).download.clone();
         let starting = self.dictation.read(cx).starting;
+        let notice = self.dictation.read(cx).live_notice().map(str::to_owned);
+        let switches = self.dictation.read(cx).language_switches;
         let text = if let Some(message) = &error {
             message.clone()
         } else if let Some(download) = &download {
@@ -810,6 +829,8 @@ impl Render for Pill {
             // The last status word stays through the ending beat; only the
             // exit fade takes it away.
             match display {
+                // A refused language switch says why for a beat.
+                Phase::Recording => notice.clone().unwrap_or_default(),
                 // The daemon is still loading; naming the real wait keeps a
                 // cold start from reading as a stalled transcription.
                 Phase::Transcribing if starting => "Loading models".into(),
@@ -818,7 +839,21 @@ impl Render for Pill {
                 _ => String::new(),
             }
         };
-        let chip_w = self.fit_width(&text, window, reduce_motion);
+        // `display` (not the view) keeps the timer up through a cancel beat.
+        let elapsed = self
+            .recording_since
+            .filter(|_| display == Phase::Recording && error.is_none() && download.is_none());
+        let tag = elapsed
+            .and_then(|_| language_tag_code(self.dictation.read(cx).locked_language.as_deref()));
+        let readout_w = match (&elapsed, &tag) {
+            (None, _) => 0.,
+            (Some(_), None) => TIME_READOUT_W,
+            (Some(_), Some(code)) => {
+                let tag_w = shaped_width(window, code, gpui::font(theme::FONT_MONO), 11.);
+                tag_w + READOUT_GAP + TIME_READOUT_W
+            }
+        };
+        let chip_w = self.fit_width(&text, readout_w, window, reduce_motion);
         let grille = self.grille(&view, reduce_motion);
 
         // Staged exit, driven off closing_since by the 30fps repaint loop:
@@ -855,10 +890,6 @@ impl Render for Pill {
             (content_alpha, 1. - sink)
         };
 
-        // `display` (not the view) keeps the timer up through a cancel beat.
-        let elapsed = self
-            .recording_since
-            .filter(|_| display == Phase::Recording && error.is_none() && download.is_none());
         let mut content = div()
             .size_full()
             .flex()
@@ -882,22 +913,21 @@ impl Render for Pill {
                             phase_key(display) * 4
                                 + u64::from(error.is_some()) * 2
                                 + u64::from(download.is_some())
-                                + u64::from(starting) * 8,
+                                + u64::from(starting) * 8
+                                + u64::from(notice.is_some()) * 16,
                         ),
                         Animation::new(CONTENT_FADE).with_easing(ease_out_quint()),
                         |el, delta| el.opacity(delta),
                     ),
             );
         if let Some(since) = elapsed {
-            let tag = language_tag_code(self.dictation.read(cx).locked_language.as_deref());
+            let reveal = (self.animate_lang_reveal || switches > 0).then_some(switches);
             let readout = div()
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .children(
-                    tag.map(|code| language_tag(code, self.animate_lang_reveal, reduce_motion)),
-                )
+                .gap(px(READOUT_GAP))
+                .children(tag.map(|code| language_tag(code, reveal, reduce_motion)))
                 .child(time_readout(since));
             content = content.child(readout);
         }
