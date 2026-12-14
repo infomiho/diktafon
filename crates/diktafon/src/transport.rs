@@ -92,6 +92,7 @@ impl ReprocessHandle {
         &self,
         samples: Vec<f32>,
         config: SessionConfig,
+        models: ModelSelection,
     ) -> Option<mpsc::Receiver<ReprocessResult>> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
@@ -99,6 +100,7 @@ impl ReprocessHandle {
                 samples,
                 vad_model: self.vad_model.clone(),
                 config,
+                models,
                 reply: reply_tx,
             }))
             .ok()?;
@@ -531,6 +533,9 @@ struct Transport {
     /// Mirrored to [`DaemonClient::spawned_at`] whenever a daemon is spawned.
     spawned_at: Arc<Mutex<Option<Instant>>>,
     models: ModelSelectionControl,
+    /// Set while a rerun drives the daemon with models other than the
+    /// dictation selection; connecting and spawning ask for these instead.
+    rerun_models: Option<ModelSelection>,
     connected_models: Option<ModelSelection>,
     observed_models: ModelSelection,
     model_refresh_pending: bool,
@@ -566,6 +571,7 @@ impl Transport {
             retired_mismatch: false,
             spawned_at,
             models,
+            rerun_models: None,
             connected_models: None,
             observed_models,
             model_refresh_pending: false,
@@ -756,6 +762,7 @@ impl Transport {
             samples,
             vad_model,
             mut config,
+            models: rerun_models,
             reply,
         } = req;
         config.no_history = true;
@@ -781,6 +788,12 @@ impl Transport {
         };
         self.session = TransportSession::Reprocessing;
         self.reprocessing.store(true, Ordering::Release);
+        // A rerun in another language needs that language's daemon; the
+        // dictation selection comes back once the rerun ends.
+        if self.connected_models.as_ref() != Some(&rerun_models) {
+            self.drop_conn();
+        }
+        self.rerun_models = Some(rerun_models);
         // The daemon may be mid-respawn from an earlier switch; ride out
         // the churn instead of failing the first send. Afterwards the models
         // are rechecked: a switch that landed during the wait must not run
@@ -921,6 +934,11 @@ impl Transport {
     fn end_reprocess(&mut self) {
         self.reprocessing.store(false, Ordering::Release);
         self.ledger.clear_reprocess();
+        if self.rerun_models.take().is_some()
+            && self.connected_models.as_ref() != Some(&self.models.get())
+        {
+            self.model_refresh_pending = true;
+        }
         if matches!(self.session, TransportSession::Reprocessing) {
             self.session = TransportSession::Idle;
         }
@@ -976,7 +994,9 @@ impl Transport {
             }
         }
         if matches!(failure, ConnectFailure::NoDaemon(_))
-            && self.supervisor.try_spawn(&self.socket, &self.models.get())
+            && self
+                .supervisor
+                .try_spawn(&self.socket, &self.requested_models())
         {
             *self.spawned_at.lock().unwrap() = Some(Instant::now());
             if let Some(tx) = &self.ledger.phase_tx {
@@ -1033,8 +1053,15 @@ impl Transport {
         None
     }
 
+    /// The models a new connection asks the daemon for.
+    fn requested_models(&self) -> ModelSelection {
+        self.rerun_models
+            .clone()
+            .unwrap_or_else(|| self.models.get())
+    }
+
     fn connect(&self) -> Result<(UnixStream, ModelSelection), ConnectFailure> {
-        let requested = self.models.get();
+        let requested = self.requested_models();
         let stream = UnixStream::connect(&self.socket).map_err(ConnectFailure::NoDaemon)?;
         self.handshake(&stream, &requested)
             .map_err(ConnectFailure::Rejected)?;
@@ -1333,6 +1360,7 @@ mod tests {
                 // which keeps every fake-daemon assertion exact.
                 vad_model: PathBuf::from("/nonexistent-silero.onnx"),
                 config,
+                models: ModelSelection::default(),
                 reply: reply_tx,
             }))
             .unwrap();
@@ -1501,6 +1529,73 @@ mod tests {
         });
         let err = run_reprocess(&client, vec![0.0; 160]).unwrap_err();
         assert!(err.contains("switching"), "{err}");
+    }
+
+    #[test]
+    fn a_rerun_in_another_language_borrows_its_models_then_restores_dictation() {
+        let socket = test_socket("repro-other-language");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let croatian = ModelSelection {
+            transcription: "diktafon-dictate-hr-1-q5-k-m".into(),
+            polishing: "diktafon-polisher-hr-1-q5-k-m".into(),
+        };
+        let (hello_tx, hello_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            for _ in 0..3 {
+                let (stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let Some(ClientMsg::Hello { models, .. }) = read_frame(&mut reader).unwrap() else {
+                    panic!("expected Hello");
+                };
+                hello_tx.send(models.clone()).unwrap();
+                write_frame(
+                    &mut writer,
+                    &DaemonMsg::Hello {
+                        version: PROTOCOL_VERSION,
+                        models,
+                    },
+                )
+                .unwrap();
+                write_frame(&mut writer, &DaemonMsg::Ready).unwrap();
+                while let Ok(Some(msg)) = read_frame::<ClientMsg>(&mut reader) {
+                    if matches!(msg, ClientMsg::Flush) {
+                        write_frame(&mut writer, &DaemonMsg::Final("rerun".into())).unwrap();
+                    }
+                }
+            }
+        });
+
+        let client = DaemonClient::spawn(socket.clone(), None, None, ModelSelection::default());
+        let wait = Duration::from_secs(5);
+        assert_eq!(
+            hello_rx.recv_timeout(wait).unwrap(),
+            ModelSelection::default()
+        );
+        let (reply_tx, reply_rx) = mpsc::channel();
+        client
+            .chunk_tx
+            .send(Msg::Reprocess(ReprocessRequest {
+                samples: vec![0.0; 160],
+                vad_model: PathBuf::from("/nonexistent-silero.onnx"),
+                config: SessionConfig::default(),
+                models: croatian.clone(),
+                reply: reply_tx,
+            }))
+            .unwrap();
+        assert_eq!(hello_rx.recv_timeout(wait).unwrap(), croatian);
+        assert_eq!(
+            reply_rx.recv_timeout(wait).unwrap().unwrap().polished,
+            "rerun"
+        );
+        assert_eq!(
+            hello_rx.recv_timeout(wait).unwrap(),
+            ModelSelection::default(),
+            "the dictation models come back once the rerun ends"
+        );
+        drop(client);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(socket);
     }
 
     #[test]

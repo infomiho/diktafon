@@ -32,6 +32,10 @@ pub struct HistoryEntry {
     /// for sessions whose audio was not retained, so old lines still parse.
     #[serde(default)]
     pub recording: Option<String>,
+    /// ISO 639-1 code of the language the dictation ran in. Absent for entries
+    /// written before it was recorded.
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 impl HistoryEntry {
@@ -47,6 +51,7 @@ impl HistoryEntry {
             transcription_model: None,
             polishing_model: None,
             recording: None,
+            language: None,
         }
     }
 }
@@ -244,6 +249,20 @@ mod tests {
             serde_json::from_str(r#"{"at":"2026-08-26T00:00:00Z","raw":"r","polished":"p"}"#)
                 .unwrap();
         assert_eq!(old.recording, None);
+    }
+
+    #[test]
+    fn the_language_roundtrips_and_defaults_absent() {
+        let mut entry = HistoryEntry::now("raw", "Raw.");
+        entry.language = Some("hr".into());
+        let json = serde_json::to_string(&entry).unwrap();
+        let parsed: HistoryEntry = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.language.as_deref(), Some("hr"));
+
+        let old: HistoryEntry =
+            serde_json::from_str(r#"{"at":"2026-08-26T00:00:00Z","raw":"r","polished":"p"}"#)
+                .unwrap();
+        assert_eq!(old.language, None);
     }
 
     /// `polished` per line, oldest first.

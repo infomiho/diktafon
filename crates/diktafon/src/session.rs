@@ -554,7 +554,7 @@ fn unready_language(
 
 /// The pill text for a dictation in a language that is not downloaded yet.
 /// Kept short: the pill stops growing at 260px, about 28 characters of text.
-fn unready_message(language: &str, state: DownloadState) -> String {
+pub(crate) fn unready_message(language: &str, state: DownloadState) -> String {
     let name = language_name(language);
     match state {
         DownloadState::Failed => format!("{name} download failed"),

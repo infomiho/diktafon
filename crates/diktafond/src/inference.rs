@@ -444,6 +444,7 @@ impl Inference {
                                 polish_ms.is_some().then(|| selection.polishing.clone());
                             entry.recording =
                                 (!config.recording.is_empty()).then(|| config.recording.clone());
+                            entry.language = Some(config.language.clone());
                             if let Err(e) =
                                 diktafon_protocol::history::append_to(history_path, &entry)
                             {

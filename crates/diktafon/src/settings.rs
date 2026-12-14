@@ -6,7 +6,7 @@
 
 use crate::config::{
     HOLD_THRESHOLD, HotkeyBehavior, LANGUAGES, LanguageProfile, NO_POLISHING_MODEL,
-    SessionSettings, catalog, format_size, language_name, model_size_description,
+    SessionSettings, format_size, language_name, model_short_name, model_size_description,
     polishing_models_for, selection_models, transcription_models_for,
 };
 use crate::control_line;
@@ -33,7 +33,8 @@ use gpui_component::searchable_list::SearchableVec;
 use gpui_component::select::{Select, SelectEvent, SelectState};
 use gpui_component::switch::Switch;
 use gpui_component::{
-    ActiveTheme, Disableable, Icon, IconName, IndexPath, Root, Sizable, StyledExt, h_flex, v_flex,
+    ActiveTheme, Disableable, Icon, IconName, IndexPath, Root, Selectable, Sizable, StyledExt,
+    h_flex, v_flex,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -375,8 +376,62 @@ struct History {
 struct Rerun {
     text: String,
     raw: String,
+    language: String,
     asr_model: String,
     polishing_model: Option<String>,
+}
+
+/// One entry of a History row's rerun menu.
+#[derive(Debug, PartialEq)]
+struct RerunChoice {
+    language: String,
+    label: String,
+    /// The language the dictation ran in.
+    used: bool,
+}
+
+/// A rerun choice per configured language, in profile order. `used` is the
+/// dictation's own language, unknown for entries older than the field.
+fn rerun_choices(languages: &[LanguageProfile], used: Option<&str>) -> Vec<RerunChoice> {
+    languages
+        .iter()
+        .map(|profile| RerunChoice {
+            language: profile.language.clone(),
+            label: format!("Rerun in {}", language_name(&profile.language)),
+            used: used == Some(profile.language.as_str()),
+        })
+        .collect()
+}
+
+/// The History rerun icon as a popover trigger, lit while its menu is open
+/// or its rerun is in flight.
+#[derive(IntoElement)]
+struct RerunTrigger {
+    entry_ix: usize,
+    lit: bool,
+}
+
+impl Selectable for RerunTrigger {
+    fn selected(mut self, selected: bool) -> Self {
+        self.lit = selected;
+        self
+    }
+
+    fn is_selected(&self) -> bool {
+        self.lit
+    }
+}
+
+impl RenderOnce for RerunTrigger {
+    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+        SettingsWindow::history_button(
+            ("retranscribe", self.entry_ix),
+            DiktafonIcon::Restart,
+            self.lit,
+            false,
+            false,
+        )
+    }
 }
 
 impl History {
@@ -2280,19 +2335,7 @@ impl SettingsWindow {
                                                     .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
                                                     .child(name),
                                             )
-                                            .child(
-                                                div()
-                                                    .font_family(theme::FONT_MONO)
-                                                    .text_size(px(11.))
-                                                    .text_color(rgba(theme::TEXT_DIM | 0xFF))
-                                                    .bg(rgba(theme::SURFACE_RAISED | 0xFF))
-                                                    .border_1()
-                                                    .border_color(rgba(theme::HAIRLINE | 0x22))
-                                                    .rounded(px(4.))
-                                                    .px(px(6.))
-                                                    .py(px(1.))
-                                                    .child(code_upper),
-                                            ),
+                                            .child(Self::tag(code_upper, false)),
                                     )
                                     .child(
                                         div()
@@ -2346,26 +2389,13 @@ impl SettingsWindow {
                             .children(remaining.into_iter().enumerate().map(
                                 |(index, (code, name))| {
                                     let settings_entity = settings_entity.clone();
-                                    div()
-                                        .id(("pick-add-lang", index))
-                                        .w_full()
-                                        .h(px(32.))
-                                        .px(px(10.))
-                                        .rounded(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .text_size(px(13.))
-                                        .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
-                                        .cursor_pointer()
-                                        .hover(|el| el.bg(rgba(theme::RAISED_HOVER | 0xFF)))
+                                    Self::menu_item(("pick-add-lang", index), name)
                                         .on_click(cx.listener(move |popover, _, window, cx| {
                                             popover.dismiss(window, cx);
                                             let _ = settings_entity.update(cx, |view, cx| {
                                                 view.add_language(code, window, cx);
                                             });
                                         }))
-                                        .child(name)
                                         .child(
                                             div()
                                                 .font_family(theme::FONT_MONO)
@@ -2439,6 +2469,47 @@ impl SettingsWindow {
             .child(SharedString::from(label.to_string()))
     }
 
+    /// A mono tag for a short technical value such as a language code.
+    /// `sunken` is for a tag on a raised surface or a hover-raised row.
+    fn tag(text: impl Into<SharedString>, sunken: bool) -> Div {
+        let ground = if sunken {
+            theme::SURFACE
+        } else {
+            theme::SURFACE_RAISED
+        };
+        div()
+            .flex_none()
+            .font_family(theme::FONT_MONO)
+            .text_size(px(11.))
+            .text_color(rgba(theme::TEXT_DIM | 0xFF))
+            .bg(rgba(ground | 0xFF))
+            .border_1()
+            .border_color(rgba(theme::HAIRLINE | 0x22))
+            .rounded(px(4.))
+            .px(px(6.))
+            .py(px(1.))
+            .child(text.into())
+    }
+
+    /// One 32px choice in a popover menu. Callers add the click handler and
+    /// an optional trailing child.
+    fn menu_item(id: (&'static str, usize), label: impl Into<SharedString>) -> Stateful<Div> {
+        div()
+            .id(id)
+            .w_full()
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .text_size(px(13.))
+            .text_color(rgba(theme::TEXT_PRIMARY | 0xFF))
+            .cursor_pointer()
+            .hover(|el| el.bg(rgba(theme::RAISED_HOVER | 0xFF)))
+            .child(label.into())
+    }
+
     /// A 28px History row icon button. `active` tints it the polishing
     /// magenta, `danger` turns the hover red, `accent` paints it the action
     /// accent for the primary row decision.
@@ -2481,23 +2552,10 @@ impl SettingsWindow {
             .child(Icon::new(icon).small())
     }
 
-    /// Display name for a model id ("Canary 1B Flash"), falling back to the
-    /// id when the catalog does not know it.
-    fn model_display_name(id: &str) -> String {
-        catalog()
-            .models
-            .iter()
-            .find(|model| model.id == id)
-            .map(|model| model.name.clone())
-            .unwrap_or_else(|| id.to_string())
-    }
-
     fn rerun_caption(rerun: &Rerun) -> String {
-        let asr = Self::model_display_name(&rerun.asr_model);
+        let asr = model_short_name(&rerun.asr_model);
         match &rerun.polishing_model {
-            Some(polishing_model) => {
-                format!("{asr} + {}", Self::model_display_name(polishing_model))
-            }
+            Some(polishing_model) => format!("{asr} + {}", model_short_name(polishing_model)),
             None => asr,
         }
     }
@@ -2560,10 +2618,10 @@ impl SettingsWindow {
         }
     }
 
-    /// Rerun the entry's retained clip through the currently selected models.
+    /// Rerun the entry's retained clip through `language`'s models.
     /// Single-flight; the original result is never touched and neither
     /// history nor audio is written. Every outcome reports in place.
-    fn retranscribe(&mut self, entry_ix: usize, cx: &mut Context<Self>) {
+    fn retranscribe(&mut self, entry_ix: usize, language: String, cx: &mut Context<Self>) {
         let Some(entry) = self.history.entries.get(entry_ix).cloned() else {
             return;
         };
@@ -2589,15 +2647,24 @@ impl SettingsWindow {
                 return;
             }
         };
-        let (config, asr_model, polishing_model) = {
-            let settings = self.settings.lock().unwrap();
-            let models = settings.models();
-            let mut config = settings.session();
-            config.no_history = true;
-            config.recording = String::new();
-            (config, models.transcription, models.polishing)
+        let Some(profile) = self.settings.lock().unwrap().profile(&language).cloned() else {
+            self.set_notice(
+                format!("{} is no longer set up.", language_name(&language)),
+                cx,
+            );
+            return;
         };
-        let Some(reply_rx) = self.reprocess.request(samples, config) else {
+        let downloads = &cx.global::<crate::AppServices>().downloads;
+        if let Some(state) = downloads.state(&profile.selection()) {
+            self.set_notice(crate::session::unready_message(&language, state), cx);
+            return;
+        }
+        let mut config = self.settings.lock().unwrap().session_for(&profile);
+        config.no_history = true;
+        config.recording = String::new();
+        let models = SessionSettings::models_for(profile);
+        let (asr_model, polishing_model) = (models.transcription.clone(), models.polishing.clone());
+        let Some(reply_rx) = self.reprocess.request(samples, config, models) else {
             self.set_notice("Dictation client is gone.".into(), cx);
             return;
         };
@@ -2622,6 +2689,7 @@ impl SettingsWindow {
                             Rerun {
                                 text: result.polished,
                                 raw: result.raw,
+                                language: language.clone(),
                                 asr_model: asr_model.clone(),
                                 polishing_model: result
                                     .polish_ms
@@ -2666,6 +2734,7 @@ impl SettingsWindow {
         adopted.polished = rerun.text.clone();
         adopted.transcription_model = Some(rerun.asr_model.clone());
         adopted.polishing_model = rerun.polishing_model.clone();
+        adopted.language = Some(rerun.language.clone());
         match diktafon_protocol::history::replace_matching(
             &diktafon_protocol::history::path(),
             &entry,
@@ -2748,6 +2817,69 @@ impl SettingsWindow {
         .detach();
     }
 
+    /// The rerun button. With one language it reruns at once; with more it
+    /// opens a menu asking which language the dictation should have been.
+    fn rerun_control(
+        &self,
+        entry_ix: usize,
+        working: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let used = self.history.entries[entry_ix].language.as_deref();
+        let choices = rerun_choices(&self.languages, used);
+        if let [only] = choices.as_slice() {
+            let language = only.language.clone();
+            return Self::history_button(
+                ("retranscribe", entry_ix),
+                DiktafonIcon::Restart,
+                working,
+                false,
+                false,
+            )
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.retranscribe(entry_ix, language.clone(), cx);
+                cx.notify();
+            }))
+            .into_any_element();
+        }
+        let settings_entity = cx.entity().downgrade();
+        let choices = Arc::new(choices);
+        Popover::new(("rerun-menu", entry_ix))
+            .p(px(6.))
+            .trigger(RerunTrigger {
+                entry_ix,
+                lit: working,
+            })
+            .content(move |_, _window, cx| {
+                let settings_entity = settings_entity.clone();
+                v_flex()
+                    .w(px(200.))
+                    .gap(px(2.))
+                    .children(choices.iter().enumerate().map(|(index, choice)| {
+                        let settings_entity = settings_entity.clone();
+                        let language = choice.language.clone();
+                        Self::menu_item(("rerun-in", index), choice.label.clone())
+                            .on_click(cx.listener(move |popover, _, window, cx| {
+                                popover.dismiss(window, cx);
+                                let language = language.clone();
+                                let _ = settings_entity.update(cx, |view, cx| {
+                                    view.retranscribe(entry_ix, language, cx);
+                                    cx.notify();
+                                });
+                            }))
+                            .when(choice.used, |el| {
+                                el.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(rgba(theme::TEXT_FAINT | 0xFF))
+                                        .child("used"),
+                                )
+                            })
+                    }))
+            })
+            .into_any_element()
+    }
+
     fn history_row(&self, entry_ix: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let entry = &self.history.entries[entry_ix];
         let copied = self.history.copied == Some(entry_ix);
@@ -2784,12 +2916,20 @@ impl SettingsWindow {
                     .gap(px(14.))
                     .w_full()
                     .child(
-                        div()
+                        v_flex()
                             .w(px(40.))
                             .flex_none()
-                            .text_size(px(13.))
-                            .text_color(rgba(theme::TEXT_FAINT | 0xFF))
-                            .child(local_time(&entry.at)),
+                            .items_start()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .text_color(rgba(theme::TEXT_FAINT | 0xFF))
+                                    .child(local_time(&entry.at)),
+                            )
+                            .when_some(entry.language.as_deref(), |el, language| {
+                                el.child(Self::tag(language.to_uppercase(), true))
+                            }),
                     )
                     .child(
                         v_flex()
@@ -2831,21 +2971,7 @@ impl SettingsWindow {
                                     .when_some(play_name, |el, name| {
                                         let working =
                                             self.history.working.as_deref() == Some(&name);
-                                        el.child(
-                                            Self::history_button(
-                                                ("retranscribe", entry_ix),
-                                                DiktafonIcon::Restart,
-                                                working,
-                                                false,
-                                                false,
-                                            )
-                                            .on_click(
-                                                cx.listener(move |view, _, _, cx| {
-                                                    view.retranscribe(entry_ix, cx);
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                        )
+                                        el.child(self.rerun_control(entry_ix, working, cx))
                                     })
                                     .child(
                                         div()
@@ -2988,9 +3114,15 @@ impl SettingsWindow {
                                                 .items_center()
                                                 .justify_between()
                                                 .child(
-                                                    div()
+                                                    h_flex()
+                                                        .gap(px(8.))
+                                                        .items_center()
                                                         .text_size(px(13.))
                                                         .text_color(cx.theme().muted_foreground)
+                                                        .child(Self::tag(
+                                                            rerun.language.to_uppercase(),
+                                                            true,
+                                                        ))
                                                         .child(caption),
                                                 )
                                                 .child(
@@ -3186,6 +3318,7 @@ impl Render for SettingsWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::catalog;
 
     #[test]
     fn diff_flags_only_rerun_side_changes() {
@@ -3218,12 +3351,34 @@ mod tests {
     #[test]
     fn model_names_fall_back_to_ids() {
         assert_eq!(
-            SettingsWindow::model_display_name("canary-1b-flash-q5-k-m"),
+            model_short_name("canary-1b-flash-q5-k-m"),
             "Canary 1B Flash"
         );
+        assert_eq!(model_short_name("no-such-model"), "no-such-model");
+    }
+
+    #[test]
+    fn rerun_choices_offer_every_language_and_mark_the_one_used() {
+        let languages = [
+            LanguageProfile::default_for("en"),
+            LanguageProfile::default_for("hr"),
+        ];
+        let choices = rerun_choices(&languages, Some("en"));
+        let labels: Vec<(&str, bool)> = choices
+            .iter()
+            .map(|choice| (choice.label.as_str(), choice.used))
+            .collect();
         assert_eq!(
-            SettingsWindow::model_display_name("no-such-model"),
-            "no-such-model"
+            labels,
+            [("Rerun in English", true), ("Rerun in Croatian", false)]
+        );
+        assert_eq!(choices[1].language, "hr");
+
+        // An entry older than the language field marks nothing.
+        assert!(
+            rerun_choices(&languages, None)
+                .iter()
+                .all(|choice| !choice.used)
         );
     }
 

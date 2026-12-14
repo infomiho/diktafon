@@ -504,10 +504,21 @@ impl SessionSettings {
             .unwrap_or_else(|| LanguageProfile::default_for(CONFIG.language))
     }
 
+    /// The configured profile for `lang`, if it is one of the languages.
+    pub fn profile(&self, lang: &str) -> Option<&LanguageProfile> {
+        self.languages
+            .iter()
+            .find(|profile| profile.language == lang)
+    }
+
     pub fn session(&self) -> SessionConfig {
-        let active = self.active_profile();
+        self.session_for(&self.active_profile())
+    }
+
+    /// Session settings for dictating in `profile`'s language.
+    pub fn session_for(&self, profile: &LanguageProfile) -> SessionConfig {
         SessionConfig {
-            language: active.language,
+            language: profile.language.clone(),
             control_line: self.control_line.clone(),
             apple_prompt: self.apple_prompt.clone(),
             recording: String::new(),
@@ -516,7 +527,12 @@ impl SessionSettings {
     }
 
     pub fn models(&self) -> ModelSelection {
-        let active = self.active_profile();
+        Self::models_for(self.active_profile())
+    }
+
+    /// The models `profile` dictates with, each falling back to its
+    /// language's default when the catalog does not know it.
+    pub fn models_for(profile: LanguageProfile) -> ModelSelection {
         let catalog = catalog();
         let valid = |id: &str, category: &str| {
             catalog
@@ -524,17 +540,17 @@ impl SessionSettings {
                 .iter()
                 .any(|model| model.id == id && model.category == category)
         };
-        let transcription = if valid(&active.transcription_model, "transcription") {
-            active.transcription_model.clone()
+        let transcription = if valid(&profile.transcription_model, "transcription") {
+            profile.transcription_model.clone()
         } else {
-            LanguageProfile::default_for(&active.language).transcription_model
+            LanguageProfile::default_for(&profile.language).transcription_model
         };
-        let polishing = if !active.polishing_enabled() {
+        let polishing = if !profile.polishing_enabled() {
             NO_POLISHING_MODEL.into()
-        } else if valid(&active.polishing_model, "polishing") {
-            active.polishing_model
+        } else if valid(&profile.polishing_model, "polishing") {
+            profile.polishing_model
         } else {
-            LanguageProfile::default_for(&active.language).polishing_model
+            LanguageProfile::default_for(&profile.language).polishing_model
         };
         ModelSelection {
             transcription,

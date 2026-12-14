@@ -112,6 +112,9 @@ pub struct ReprocessRequest {
     pub vad_model: PathBuf,
     /// Session settings for the rerun; `no_history` must be set.
     pub config: SessionConfig,
+    /// Models the rerun goes through, which may be another language's than
+    /// the ones dictation has resident.
+    pub models: ModelSelection,
     /// Receives exactly one answer: the rerun, or why it never ran.
     pub reply: std::sync::mpsc::Sender<ReprocessResult>,
 }
