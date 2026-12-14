@@ -9,7 +9,7 @@ use crate::config::{HOLD_THRESHOLD, HotkeyBehavior, SessionSettings, language_na
 use crate::dictation::PhaseEvent;
 use crate::downloads::{DownloadState, ModelDownloads};
 use crate::permissions;
-use crate::slid::LanguageIdentifier;
+use crate::slid::{LanguageIdentifier, LanguageScores};
 use crate::transport::{DaemonClient, ModelSelectionControl};
 use crate::{muting, paste, sounds, stats};
 use diktafon_protocol::{Msg, SessionConfig};
@@ -294,8 +294,12 @@ impl Dictations {
             ChunkRouter::Auto(AutoLanguageGate::new(
                 self.daemon.chunk_tx.clone(),
                 move |audio| {
-                    let detected = identify_or_fallback(&slid, audio, &configured, &fallback);
-                    println!("detected language: {detected}");
+                    let scores = score_speech(&slid, audio, &configured);
+                    let detected = detected_language(scores.as_ref(), &fallback);
+                    match &scores {
+                        Some(scores) => println!("detected language: {detected} ({scores})"),
+                        None => println!("detected language: {detected} (no speech, fallback)"),
+                    }
                     if let Some(reason) = unready_language(&detected, &settings, &downloads) {
                         *rejection.lock().unwrap() = Some(reason);
                         return None;
@@ -509,30 +513,33 @@ fn initial_locked_language(settings: &SessionSettings) -> Option<String> {
     Some(settings.active_profile().language)
 }
 
-fn identify_or_fallback(
+/// Scores the configured languages on `audio`, or `None` when there is no
+/// speech or no detector to score it with.
+fn score_speech(
     slid: &Arc<Mutex<Option<LanguageIdentifier>>>,
     audio: &[f32],
     configured: &[String],
-    fallback: &str,
-) -> String {
+) -> Option<LanguageScores> {
     if crate::slid::trim_leading_silence(audio).is_empty() {
-        return fallback.to_string();
+        return None;
     }
     let mut guard = slid.lock().unwrap();
     if guard.is_none() {
         match LanguageIdentifier::load_cached() {
             Ok(Some(identifier)) => *guard = Some(identifier),
-            Ok(None) => return fallback.to_string(),
+            Ok(None) => return None,
             Err(e) => {
                 eprintln!("loading language detector failed: {e:#}");
-                return fallback.to_string();
+                return None;
             }
         }
     }
-    guard
-        .as_mut()
-        .map(|identifier| identifier.identify_language(audio, configured, fallback))
-        .unwrap_or_else(|| fallback.to_string())
+    guard.as_mut()?.score_languages(audio, configured)
+}
+
+/// The scored winner, or `fallback` when nothing could be scored.
+fn detected_language(scores: Option<&LanguageScores>, fallback: &str) -> String {
+    scores.map_or(fallback, LanguageScores::best).to_string()
 }
 
 /// Why `language` cannot be dictated yet, if its models are not on disk.

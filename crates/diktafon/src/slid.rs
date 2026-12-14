@@ -26,8 +26,9 @@ const SILENCE_RMS_THRESHOLD: f32 = 0.012;
 const MIN_SPEECH_SAMPLES: usize = TARGET_RATE as usize * 3;
 /// Maximum audio fed to Silero 95 (4.0 s at 16 kHz).
 pub const MAX_SPEECH_SAMPLES: usize = TARGET_RATE as usize * 4;
-/// Minimum summed probability required to override the fallback language.
-const CONFIDENCE_GATE: f32 = 0.05;
+/// Floor under a probability before taking its log, so a language Silero
+/// rules out entirely still has a finite log-odds.
+const PROBABILITY_FLOOR: f32 = 1e-9;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SOUTH_SLAVIC_CODES: [&str; 4] = ["hr", "sr", "bs", "sl"];
@@ -100,21 +101,23 @@ impl LanguageIdentifier {
         });
     }
 
-    pub fn identify_language(
+    /// Scores the configured languages on `samples`, or `None` when there is
+    /// no speech to score (or the classifier fails), which callers answer
+    /// with their fallback language.
+    pub fn score_languages(
         &mut self,
         samples: &[f32],
         configured: &[String],
-        fallback: &str,
-    ) -> String {
+    ) -> Option<LanguageScores> {
         let prepared = prepare_audio(samples);
         if prepared.is_empty() {
-            return fallback.to_string();
+            return None;
         }
         match self.run_logits(&prepared) {
-            Ok(logits) => select_language_from_logits(&logits, configured, fallback),
+            Ok(logits) => LanguageScores::from_logits(&logits, configured),
             Err(e) => {
                 eprintln!("language identification failed: {e:#}");
-                fallback.to_string()
+                None
             }
         }
     }
@@ -177,29 +180,81 @@ fn prepare_audio(samples: &[f32]) -> Vec<f32> {
     tiled
 }
 
-/// Picks the highest-probability configured language from 95 Silero logits,
-/// summing South Slavic siblings into Croatian and falling back below the
-/// confidence gate.
-fn select_language_from_logits(logits: &[f32], configured: &[String], fallback: &str) -> String {
-    if logits.len() != LABELS.len() || configured.is_empty() {
-        return fallback.to_string();
-    }
-    let probs = softmax(logits);
-    let mut best_lang = fallback;
-    let mut best_score = f32::NEG_INFINITY;
+/// Silero's summed probability for each configured language, in configured
+/// order, with South Slavic siblings summed into Croatian. Configured
+/// languages are compared against each other only: speech that Silero hears
+/// as a third language still goes to the likelier configured one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LanguageScores(Vec<(String, f32)>);
 
-    for lang in configured {
-        let score = language_probability(&probs, lang);
-        if score > best_score {
-            best_score = score;
-            best_lang = lang.as_str();
+impl LanguageScores {
+    /// `None` for a malformed output or no configured languages.
+    fn from_logits(logits: &[f32], configured: &[String]) -> Option<Self> {
+        if logits.len() != LABELS.len() || configured.is_empty() {
+            return None;
         }
+        let probs = softmax(logits);
+        let scores = configured
+            .iter()
+            .map(|lang| (lang.clone(), language_probability(&probs, lang)))
+            .collect();
+        Some(Self(scores))
     }
 
-    if !best_score.is_finite() || best_score < CONFIDENCE_GATE {
-        return fallback.to_string();
+    /// The likeliest configured language; a tie goes to the first listed.
+    pub fn best(&self) -> &str {
+        let mut best = &self.0[0];
+        for scored in &self.0[1..] {
+            if scored.1 > best.1 {
+                best = scored;
+            }
+        }
+        &best.0
     }
-    best_lang.to_string()
+
+    /// Natural log of `lang`'s probability, floored so it stays finite.
+    /// `None` when `lang` is not configured.
+    pub fn log_probability(&self, lang: &str) -> Option<f32> {
+        self.0
+            .iter()
+            .find(|(code, _)| code == lang)
+            .map(|(_, p)| p.max(PROBABILITY_FLOOR).ln())
+    }
+
+    /// How much likelier `lang` is than `other`, as a natural-log ratio.
+    pub fn log_odds(&self, lang: &str, other: &str) -> Option<f32> {
+        Some(self.log_probability(lang)? - self.log_probability(other)?)
+    }
+
+    /// The best language's closest competitor, if more than one is configured.
+    fn runner_up(&self) -> Option<&str> {
+        let best = self.best();
+        self.0
+            .iter()
+            .filter(|(code, _)| code != best)
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(code, _)| code.as_str())
+    }
+}
+
+/// Every probability, then the winner's log-odds over its runner-up, e.g.
+/// `en 0.120, hr 0.850, hr over en log-odds 1.96`.
+impl std::fmt::Display for LanguageScores {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let probabilities: Vec<String> = self
+            .0
+            .iter()
+            .map(|(code, p)| format!("{code} {p:.3}"))
+            .collect();
+        write!(f, "{}", probabilities.join(", "))?;
+        let best = self.best();
+        if let Some(runner_up) = self.runner_up()
+            && let Some(odds) = self.log_odds(best, runner_up)
+        {
+            write!(f, ", {best} over {runner_up} log-odds {odds:.2}")?;
+        }
+        Ok(())
+    }
 }
 
 fn softmax(logits: &[f32]) -> Vec<f32> {
@@ -328,6 +383,13 @@ mod tests {
         codes.iter().map(|s| (*s).to_string()).collect()
     }
 
+    fn best_of(logits: &[f32], codes: &[&str]) -> String {
+        LanguageScores::from_logits(logits, &configured(codes))
+            .unwrap()
+            .best()
+            .to_string()
+    }
+
     #[test]
     fn label_indices_match_silero_95_order() {
         assert_eq!(LABELS.len(), 95);
@@ -344,17 +406,11 @@ mod tests {
         let mut logits = vec![-10.0f32; 95];
         logits[30] = 6.0;
         logits[9] = 1.0;
-        assert_eq!(
-            select_language_from_logits(&logits, &configured(&["en", "hr"]), "hr"),
-            "en"
-        );
+        assert_eq!(best_of(&logits, &["en", "hr"]), "en");
 
         logits[30] = 1.0;
         logits[9] = 6.0;
-        assert_eq!(
-            select_language_from_logits(&logits, &configured(&["en", "hr"]), "en"),
-            "hr"
-        );
+        assert_eq!(best_of(&logits, &["en", "hr"]), "hr");
     }
 
     #[test]
@@ -367,10 +423,7 @@ mod tests {
         logits[77] = 1.5; // sr
         logits[90] = 1.5; // bs
         logits[47] = 1.2; // sl
-        assert_eq!(
-            select_language_from_logits(&logits, &configured(&["en", "hr"]), "en"),
-            "hr"
-        );
+        assert_eq!(best_of(&logits, &["en", "hr"]), "hr");
     }
 
     #[test]
@@ -379,22 +432,59 @@ mod tests {
         logits[75] = 7.0; // de
         logits[30] = 2.0; // en
         logits[9] = 1.0; // hr
-        assert_eq!(
-            select_language_from_logits(&logits, &configured(&["en", "hr", "de"]), "en"),
-            "de"
-        );
+        assert_eq!(best_of(&logits, &["en", "hr", "de"]), "de");
     }
 
     #[test]
-    fn confidence_gate_falls_back_when_configured_languages_have_low_mass() {
+    fn low_mass_still_goes_to_the_likelier_configured_language() {
         let mut logits = vec![-10.0f32; 95];
         logits[0] = 10.0; // fr dominates
         logits[30] = 1.0; // en ~ 0.0001
         logits[9] = 0.5; // hr ~ 0.00007
+        assert_eq!(best_of(&logits, &["hr", "en"]), "en");
+    }
+
+    #[test]
+    fn a_tie_goes_to_the_first_configured_language() {
+        let logits = vec![0.0f32; 95];
+        assert_eq!(best_of(&logits, &["en", "de"]), "en");
+        assert_eq!(best_of(&logits, &["de", "en"]), "de");
+    }
+
+    #[test]
+    fn malformed_output_or_no_languages_score_nothing() {
         assert_eq!(
-            select_language_from_logits(&logits, &configured(&["en", "hr"]), "hr"),
-            "hr"
+            LanguageScores::from_logits(&[0.0; 3], &configured(&["en"])),
+            None
         );
+        assert_eq!(LanguageScores::from_logits(&[0.0; 95], &[]), None);
+    }
+
+    #[test]
+    fn log_odds_compare_two_languages_and_stay_finite() {
+        let mut logits = vec![-10.0f32; 95];
+        logits[30] = 2.0; // en
+        logits[9] = 0.0; // hr
+        let scores = LanguageScores::from_logits(&logits, &configured(&["en", "hr"])).unwrap();
+        let odds = scores.log_odds("hr", "en").unwrap();
+        assert!((odds + 2.0).abs() < 0.01, "{odds}");
+        assert_eq!(scores.log_odds("de", "en"), None);
+
+        let mut certain = vec![-200.0f32; 95];
+        certain[30] = 200.0;
+        let scores = LanguageScores::from_logits(&certain, &configured(&["en", "hr"])).unwrap();
+        assert!(scores.log_odds("hr", "en").unwrap().is_finite());
+    }
+
+    #[test]
+    fn scores_print_every_probability_and_the_winning_margin() {
+        let mut logits = vec![-10.0f32; 95];
+        logits[30] = 2.0; // en
+        logits[9] = 0.0; // hr
+        let scores = LanguageScores::from_logits(&logits, &configured(&["hr", "en"])).unwrap();
+        let line = scores.to_string();
+        assert!(line.starts_with("hr 0.119, en 0.880"), "{line}");
+        assert!(line.ends_with("en over hr log-odds 2.00"), "{line}");
     }
 
     #[test]
@@ -502,7 +592,9 @@ mod tests {
             paths.sort();
             for path in paths {
                 let samples = crate::recordings::samples(&path).unwrap();
-                let detected = slid.identify_language(&samples, &langs, "en");
+                let detected = slid
+                    .score_languages(&samples, &langs)
+                    .map_or_else(|| "en".to_string(), |scores| scores.best().to_string());
                 let ok = detected == expected;
                 eprintln!(
                     "{}: expected={expected} detected={detected} ({:.2}s)",
