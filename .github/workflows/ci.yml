@@ -18,13 +18,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
       - name: Format
         run: cargo fmt --all --check
       - name: Clippy
-        run: cargo clippy --all-targets --locked -- -D warnings
+        run: mbx clippy --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --locked
+        run: mbx test --locked
 
   web:
     runs-on: ubuntu-latest
@@ -32,13 +32,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: jdx/mise-action@v5
       - run: cargo fmt --manifest-path web/Cargo.toml -- --check
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@v1
         with:
-          workspaces: web
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --locked --manifest-path web/Cargo.toml
-      - run: cargo clippy --all-targets --locked --manifest-path web/Cargo.toml -- -D warnings
-      - run: cargo test --locked --manifest-path web/Cargo.toml
+          working-directory: web
+      - run: mbx build --locked --manifest-path web/Cargo.toml
+      - run: mbx clippy --all-targets --locked --manifest-path web/Cargo.toml -- -D warnings
+      - run: mbx test --locked --manifest-path web/Cargo.toml
       - name: Assets stay in sync
         run: |
           cmp assets/diktafon-mark.svg web/static/diktafon-mark.svg
