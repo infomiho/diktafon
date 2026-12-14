@@ -4,12 +4,14 @@
 //! daemon, cues, pasting, timings, and the phase events the UI mirrors — is
 //! decided here, so the lifecycle can be read in one place.
 
-use crate::capture::{AutoLanguageGate, ChunkRouter, Lock, Recorder, Session};
+use crate::capture::{
+    AutoLanguageGate, ChunkRouter, Lock, RecheckCallback, Recorder, RestartCallback, Session,
+};
 use crate::config::{HOLD_THRESHOLD, HotkeyBehavior, SessionSettings, language_name};
 use crate::dictation::PhaseEvent;
 use crate::downloads::{DownloadState, ModelDownloads};
 use crate::permissions;
-use crate::slid::{LanguageIdentifier, LanguageScores};
+use crate::slid::{LanguageIdentifier, LanguageScores, LanguageTally};
 use crate::transport::{DaemonClient, ModelSelectionControl};
 use crate::{muting, paste, sounds, stats};
 use diktafon_protocol::{Msg, SessionConfig};
@@ -299,24 +301,34 @@ impl Dictations {
             let rec_name = recording_name.clone();
             let downloads = self.downloads.clone();
             let rejection = rejection.clone();
-            ChunkRouter::auto(AutoLanguageGate::new(
-                self.daemon.chunk_tx.clone(),
-                move |audio| {
-                    let scores = score_speech(&slid, audio, &configured);
-                    let detected = detected_language(scores.as_ref(), &fallback);
-                    match &scores {
-                        Some(scores) => println!("detected language: {detected} ({scores})"),
-                        None => println!("detected language: {detected} (no speech, fallback)"),
-                    }
-                    if let Some(reason) = unready_language(&detected, &settings, &downloads) {
-                        *rejection.lock().unwrap() = Some(reason);
-                        return Lock::Reject { language: detected };
-                    }
-                    Lock::Start(apply_locked_language(
-                        &detected, &rec_name, &settings, &models, &phases, true,
-                    ))
-                },
-            ))
+            let tally = Arc::new(Mutex::new(None));
+            let recheck = language_recheck(
+                self.slid.clone(),
+                configured.clone(),
+                tally.clone(),
+                switcher.clone(),
+            );
+            let gate = AutoLanguageGate::new(self.daemon.chunk_tx.clone(), move |audio| {
+                let scores = score_speech(&slid, audio, &configured);
+                let detected = detected_language(scores.as_ref(), &fallback);
+                match &scores {
+                    Some(scores) => println!("detected language: {detected} ({scores})"),
+                    None => println!("detected language: {detected} (no speech, fallback)"),
+                }
+                if let Some(reason) = unready_language(&detected, &settings, &downloads) {
+                    *rejection.lock().unwrap() = Some(reason);
+                    return Lock::Reject { language: detected };
+                }
+                let mut locked = LanguageTally::new(&detected);
+                if let Some(scores) = &scores {
+                    locked.add(scores);
+                }
+                *tally.lock().unwrap() = Some(locked);
+                Lock::Start(apply_locked_language(
+                    &detected, &rec_name, &settings, &models, &phases, true,
+                ))
+            });
+            ChunkRouter::auto(gate, recheck)
         } else {
             // The daemon stamps this name into the history entry; the matching WAV
             // is written at release. Empty when retention is off.
@@ -561,6 +573,29 @@ fn score_speech(
         }
     }
     guard.as_mut()?.score_languages(audio, configured)
+}
+
+/// Re-scores recent speech while an auto-detected dictation records and
+/// moves it to the language the running mean favours, through the same
+/// restart as the switch hotkey. `tally` holds the detection it locked on.
+fn language_recheck(
+    slid: Arc<Mutex<Option<LanguageIdentifier>>>,
+    configured: Vec<String>,
+    tally: Arc<Mutex<Option<LanguageTally>>>,
+    switcher: LanguageSwitcher,
+) -> RecheckCallback {
+    Box::new(move |window| {
+        let scores = score_speech(&slid, window, &configured)?;
+        let mut guard = tally.lock().unwrap();
+        let tally = guard.as_mut()?;
+        tally.add(&scores);
+        println!("language re-check: {scores}; {tally}");
+        let target = tally.disagreement()?.to_owned();
+        println!("re-check moves {} to {target}", tally.locked());
+        let switcher = switcher.clone();
+        let restart: RestartCallback = Box::new(move |_: Option<&str>| switcher.switch_to(&target));
+        Some(restart)
+    })
 }
 
 /// The scored winner, or `fallback` when nothing could be scored.
@@ -907,7 +942,7 @@ mod tests {
         let gate = AutoLanguageGate::new(tx, |_| Lock::Reject {
             language: "hr".into(),
         });
-        let mut router = ChunkRouter::auto(gate);
+        let mut router = ChunkRouter::auto(gate, Box::new(|_| None));
         let frame = vec![0.1f32; 480];
         for _ in 0..crate::capture::MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
             router.on_frame(&frame, true);

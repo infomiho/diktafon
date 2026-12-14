@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -12,6 +13,10 @@ use diktafon_protocol::{Msg, SessionConfig, TARGET_RATE};
 /// Speech duration accumulated before triggering mid-speech language detection
 /// (2.8 s at 16 kHz).
 pub const MID_SPEECH_TRIGGER_SAMPLES: usize = (TARGET_RATE as usize * 28) / 10;
+/// Speech the re-check scores at a time: the most Silero 95 is fed.
+const RECHECK_WINDOW_SAMPLES: usize = crate::slid::MAX_SPEECH_SAMPLES;
+/// New speech between two re-checks (2 s at 16 kHz).
+const RECHECK_EVERY_SAMPLES: usize = TARGET_RATE as usize * 2;
 
 /// Routes captured chunks to the daemon either directly (pinned language) or
 /// through an [`AutoLanguageGate`] that buffers until the spoken language locks.
@@ -21,6 +26,40 @@ pub struct ChunkRouter {
     route: Route,
     chunk_tx: mpsc::Sender<Msg>,
     routed: Vec<Vec<f32>>,
+    /// Auto mode only, until the dictation switches language once.
+    recheck: Option<LanguageRecheck>,
+}
+
+/// Decides, from a window of recent speech, whether the dictation should
+/// move to another language: the restart to run, or `None` to stay.
+pub type RecheckCallback = Box<dyn FnMut(&[f32]) -> Option<RestartCallback> + Send>;
+
+/// Keeps the latest speech and asks for a verdict every
+/// [`RECHECK_EVERY_SAMPLES`] of new speech once the language locked.
+struct LanguageRecheck {
+    window: VecDeque<f32>,
+    since_check: usize,
+    check: RecheckCallback,
+}
+
+impl LanguageRecheck {
+    /// Take a speech frame, returning the restart the check asked for, if
+    /// one is due and it asked. Speech before the lock fills the window but
+    /// starts no check.
+    fn on_speech(&mut self, frame: &[f32], locked: bool) -> Option<RestartCallback> {
+        self.window.extend(frame);
+        let excess = self.window.len().saturating_sub(RECHECK_WINDOW_SAMPLES);
+        self.window.drain(..excess);
+        if !locked {
+            return None;
+        }
+        self.since_check += frame.len();
+        if self.since_check < RECHECK_EVERY_SAMPLES {
+            return None;
+        }
+        self.since_check = 0;
+        (self.check)(self.window.make_contiguous())
+    }
 }
 
 enum Route {
@@ -45,20 +84,38 @@ impl ChunkRouter {
             route: Route::Direct { language },
             chunk_tx,
             routed: Vec::new(),
+            recheck: None,
         }
     }
 
-    pub fn auto(gate: AutoLanguageGate) -> Self {
+    /// Detect the language through `gate`, then keep checking it while the
+    /// dictation runs: `recheck` may move the session to another language
+    /// once.
+    pub fn auto(gate: AutoLanguageGate, recheck: RecheckCallback) -> Self {
         Self {
             chunk_tx: gate.chunk_tx.clone(),
             route: Route::Auto(gate),
             routed: Vec::new(),
+            recheck: Some(LanguageRecheck {
+                window: VecDeque::with_capacity(RECHECK_WINDOW_SAMPLES),
+                since_check: 0,
+                check: recheck,
+            }),
         }
     }
 
     pub(crate) fn on_frame(&mut self, frame: &[f32], in_speech: bool) {
         if let Route::Auto(gate) = &mut self.route {
             gate.on_frame(frame, in_speech);
+        }
+        let locked = self.has_daemon_session();
+        let Some(recheck) = self.recheck.as_mut().filter(|_| in_speech) else {
+            return;
+        };
+        if let Some(restart) = recheck.on_speech(frame, locked) {
+            // One automatic switch per dictation, whether or not it lands.
+            self.recheck = None;
+            self.restart(restart);
         }
     }
 
@@ -115,6 +172,8 @@ impl ChunkRouter {
         let Some(config) = restart(self.language()) else {
             return;
         };
+        // Any restart settles the language: no automatic switch follows it.
+        self.recheck = None;
         if self.has_daemon_session() {
             let _ = self.chunk_tx.send(Msg::Cancel);
         }
@@ -909,7 +968,7 @@ pub(crate) fn vad_chunks(vad_model: &std::path::Path, samples: &[f32]) -> Result
 struct LevelMeter {
     fft: Arc<dyn rustfft::Fft<f32>>,
     hann: Vec<f32>,
-    recent: std::collections::VecDeque<f32>,
+    recent: VecDeque<f32>,
     /// Meter ballistics: instant attack, gradual decay, so bars fall smoothly
     /// instead of strobing between ticks.
     smoothed: [f32; LEVEL_BAR_COUNT],
@@ -948,7 +1007,7 @@ impl LevelMeter {
         Self {
             fft,
             hann,
-            recent: std::collections::VecDeque::with_capacity(FFT_WINDOW),
+            recent: VecDeque::with_capacity(FFT_WINDOW),
             smoothed: [0.0; LEVEL_BAR_COUNT],
         }
     }
@@ -1271,6 +1330,10 @@ mod silero_tests {
         Box::new(move |_| Some(speaking(language)))
     }
 
+    fn never_recheck() -> RecheckCallback {
+        Box::new(|_| panic!("no re-check expected"))
+    }
+
     /// Each message as a short word, chunks by their first sample.
     fn transcript(rx: &mpsc::Receiver<Msg>) -> Vec<String> {
         rx.try_iter()
@@ -1465,6 +1528,63 @@ mod silero_tests {
     }
 
     #[test]
+    fn the_recheck_runs_every_two_seconds_of_speech_after_the_lock_and_switches_once() {
+        let (tx, rx) = mpsc::channel();
+        let gate = AutoLanguageGate::new(tx, |_| Lock::Start(speaking("en")));
+        let (window_tx, windows) = mpsc::channel();
+        let mut checks = 0;
+        let mut router = ChunkRouter::auto(
+            gate,
+            Box::new(move |window| {
+                window_tx.send(window.len()).unwrap();
+                checks += 1;
+                (checks == 2).then(|| restart_into("hr"))
+            }),
+        );
+        let frame = vec![0.1f32; 480];
+        let speak = |router: &mut ChunkRouter, samples: usize| {
+            for _ in 0..samples.div_ceil(frame.len()) {
+                router.on_frame(&frame, true);
+            }
+        };
+        // Silence never counts toward a re-check.
+        for _ in 0..1000 {
+            router.on_frame(&frame, false);
+        }
+        speak(&mut router, MID_SPEECH_TRIGGER_SAMPLES);
+        assert!(router.has_daemon_session(), "detection locked");
+        speak(&mut router, RECHECK_EVERY_SAMPLES);
+        assert_eq!(
+            windows.try_iter().collect::<Vec<_>>(),
+            [RECHECK_WINDOW_SAMPLES]
+        );
+        router.push_chunk(vec![0.25; 4]);
+        speak(&mut router, RECHECK_EVERY_SAMPLES);
+        assert_eq!(router.language(), Some("hr"), "the second check switched");
+        speak(&mut router, RECHECK_EVERY_SAMPLES * 3);
+        assert_eq!(windows.try_iter().count(), 1, "no checks after the switch");
+        assert_eq!(
+            transcript(&rx),
+            ["start en", "chunk 0.25", "cancel", "start hr", "chunk 0.25"]
+        );
+    }
+
+    #[test]
+    fn a_switch_by_hand_stops_the_recheck() {
+        let (tx, _rx) = mpsc::channel();
+        let gate = AutoLanguageGate::new(tx, |_| Lock::Start(speaking("en")));
+        let mut router = ChunkRouter::auto(gate, never_recheck());
+        let frame = vec![0.1f32; 480];
+        for _ in 0..MID_SPEECH_TRIGGER_SAMPLES.div_ceil(frame.len()) {
+            router.on_frame(&frame, true);
+        }
+        router.restart(restart_into("hr"));
+        for _ in 0..(RECHECK_EVERY_SAMPLES * 3).div_ceil(frame.len()) {
+            router.on_frame(&frame, true);
+        }
+    }
+
+    #[test]
     fn a_restart_cancels_the_session_and_replays_what_was_said() {
         let (tx, rx) = mpsc::channel();
         let mut router = ChunkRouter::direct(tx, speaking("en"));
@@ -1513,7 +1633,7 @@ mod silero_tests {
     fn a_restart_before_the_auto_lock_skips_detection() {
         let (tx, rx) = mpsc::channel();
         let gate = AutoLanguageGate::new(tx, |_| panic!("detection must not run after a switch"));
-        let mut router = ChunkRouter::auto(gate);
+        let mut router = ChunkRouter::auto(gate, never_recheck());
         router.push_chunk(vec![0.25; 4]);
         assert!(!router.has_daemon_session());
         let (seen_tx, seen) = mpsc::channel();
@@ -1536,7 +1656,7 @@ mod silero_tests {
         let rejecting = |_: &[f32]| Lock::Reject {
             language: "hr".into(),
         };
-        let mut router = ChunkRouter::auto(AutoLanguageGate::new(tx, rejecting));
+        let mut router = ChunkRouter::auto(AutoLanguageGate::new(tx, rejecting), never_recheck());
         router.on_frame(&vec![0.1f32; 480], true);
         router.push_chunk(vec![0.25; 4]);
         if let Route::Auto(gate) = &mut router.route {

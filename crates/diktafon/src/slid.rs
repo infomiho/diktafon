@@ -29,6 +29,12 @@ pub const MAX_SPEECH_SAMPLES: usize = TARGET_RATE as usize * 4;
 /// Floor under a probability before taking its log, so a language Silero
 /// rules out entirely still has a finite log-odds.
 const PROBABILITY_FLOOR: f32 = 1e-9;
+/// How far the mean log-odds must favour another language over the locked
+/// one before a dictation in flight switches to it. The switch lands at the
+/// first window that crosses it; replaying the 2026-12-14 experiment that
+/// way, 1.0 broke a dictation that 1.5 leaves alone, and both fix the same
+/// two.
+const SWITCH_MARGIN: f32 = 1.5;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 const SOUTH_SLAVIC_CODES: [&str; 4] = ["hr", "sr", "bs", "sl"];
@@ -215,15 +221,20 @@ impl LanguageScores {
     /// Natural log of `lang`'s probability, floored so it stays finite.
     /// `None` when `lang` is not configured.
     pub fn log_probability(&self, lang: &str) -> Option<f32> {
-        self.0
-            .iter()
-            .find(|(code, _)| code == lang)
-            .map(|(_, p)| p.max(PROBABILITY_FLOOR).ln())
+        self.log_probabilities()
+            .find(|(code, _)| *code == lang)
+            .map(|(_, log_p)| log_p)
     }
 
     /// How much likelier `lang` is than `other`, as a natural-log ratio.
     pub fn log_odds(&self, lang: &str, other: &str) -> Option<f32> {
         Some(self.log_probability(lang)? - self.log_probability(other)?)
+    }
+
+    fn log_probabilities(&self) -> impl Iterator<Item = (&str, f32)> {
+        self.0
+            .iter()
+            .map(|(code, p)| (code.as_str(), p.max(PROBABILITY_FLOOR).ln()))
     }
 
     /// The best language's closest competitor, if more than one is configured.
@@ -282,6 +293,87 @@ fn language_probability(probs: &[f32], lang: &str) -> f32 {
         })
         .map(|(_, &p)| p)
         .sum()
+}
+
+/// Every score one dictation collected, from the detection it locked on to
+/// each re-check window while recording. Means of log-probabilities make the
+/// mean log-odds between any two languages, so with more than two languages
+/// the likeliest one on average is compared against the locked one.
+#[derive(Debug)]
+pub struct LanguageTally {
+    locked: String,
+    log_probability_sums: Vec<(String, f32)>,
+    windows: u32,
+}
+
+impl LanguageTally {
+    pub fn new(locked: &str) -> Self {
+        Self {
+            locked: locked.to_string(),
+            log_probability_sums: Vec::new(),
+            windows: 0,
+        }
+    }
+
+    pub fn locked(&self) -> &str {
+        &self.locked
+    }
+
+    pub fn add(&mut self, scores: &LanguageScores) {
+        for (code, log_p) in scores.log_probabilities() {
+            match self
+                .log_probability_sums
+                .iter_mut()
+                .find(|(known, _)| known == code)
+            {
+                Some((_, sum)) => *sum += log_p,
+                None => self.log_probability_sums.push((code.to_string(), log_p)),
+            }
+        }
+        self.windows += 1;
+    }
+
+    fn mean_log_probability(&self, lang: &str) -> Option<f32> {
+        let (_, sum) = self
+            .log_probability_sums
+            .iter()
+            .find(|(code, _)| code == lang)?;
+        Some(sum / self.windows as f32)
+    }
+
+    /// The likeliest language on average and its mean log-odds over the
+    /// locked one.
+    fn leader(&self) -> Option<(&str, f32)> {
+        let locked = self.mean_log_probability(&self.locked)?;
+        self.log_probability_sums
+            .iter()
+            .filter_map(|(code, _)| {
+                Some((code.as_str(), self.mean_log_probability(code)? - locked))
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
+    /// The language to switch to when the mean log-odds favour it over the
+    /// locked one by more than [`SWITCH_MARGIN`].
+    pub fn disagreement(&self) -> Option<&str> {
+        let (leader, odds) = self.leader()?;
+        (leader != self.locked && odds > SWITCH_MARGIN).then_some(leader)
+    }
+}
+
+/// `mean hr over en log-odds 1.42 over 3 windows`.
+impl std::fmt::Display for LanguageTally {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let windows = self.windows;
+        match self.leader() {
+            Some((leader, odds)) if leader != self.locked => write!(
+                f,
+                "mean {leader} over {} log-odds {odds:.2} over {windows} windows",
+                self.locked
+            ),
+            _ => write!(f, "{} still leads over {windows} windows", self.locked),
+        }
+    }
 }
 
 /// Returns the local path to Silero 95, downloading and verifying it on demand.
@@ -485,6 +577,55 @@ mod tests {
         let line = scores.to_string();
         assert!(line.starts_with("hr 0.119, en 0.880"), "{line}");
         assert!(line.ends_with("en over hr log-odds 2.00"), "{line}");
+    }
+
+    /// Scores with `hr` this many nats likelier than `en`.
+    fn croatian_by(odds: f32) -> LanguageScores {
+        let mut logits = vec![-10.0f32; 95];
+        logits[30] = 0.0; // en
+        logits[9] = odds; // hr
+        LanguageScores::from_logits(&logits, &configured(&["en", "hr"])).unwrap()
+    }
+
+    #[test]
+    fn the_tally_switches_only_when_the_mean_disagrees_by_the_margin() {
+        let mut tally = LanguageTally::new("en");
+        tally.add(&croatian_by(-2.0));
+        assert_eq!(tally.disagreement(), None, "agreeing with the lock");
+        tally.add(&croatian_by(3.0));
+        assert_eq!(tally.disagreement(), None, "mean 0.5 is within the margin");
+        tally.add(&croatian_by(4.0));
+        assert_eq!(tally.disagreement(), Some("hr"), "mean 1.67 is past it");
+
+        let mut close = LanguageTally::new("en");
+        close.add(&croatian_by(1.2));
+        assert_eq!(close.disagreement(), None, "1.2 stays under the margin");
+        assert!(
+            tally
+                .to_string()
+                .starts_with("mean hr over en log-odds 1.67"),
+            "{tally}"
+        );
+    }
+
+    #[test]
+    fn an_empty_tally_never_switches() {
+        let tally = LanguageTally::new("en");
+        assert_eq!(tally.disagreement(), None);
+        assert_eq!(tally.to_string(), "en still leads over 0 windows");
+    }
+
+    #[test]
+    fn with_three_languages_the_mean_leader_is_weighed_against_the_lock() {
+        let mut logits = vec![-10.0f32; 95];
+        logits[30] = 0.0; // en
+        logits[9] = 1.5; // hr
+        logits[75] = 3.5; // de
+        let scores =
+            LanguageScores::from_logits(&logits, &configured(&["en", "hr", "de"])).unwrap();
+        let mut tally = LanguageTally::new("hr");
+        tally.add(&scores);
+        assert_eq!(tally.disagreement(), Some("de"));
     }
 
     #[test]
